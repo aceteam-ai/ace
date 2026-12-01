@@ -3,20 +3,21 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import which from "which";
 import { loadConfig } from "./config.js";
 import { WORKFLOW_PYTHON_RUNNER } from "./workflow-python-runner.js";
+import { ACETEAM_NODES_SPEC, MANAGED_VENV_DIRNAME, WORKFLOW_ENGINE_SPEC } from "./runtime-versions.js";
 
 export const UV_VERSION = "0.12.12";
-export const ACETEAM_NODES_SPEC = "aceteam-nodes[llm]==0.8.0";
-export const WORKFLOW_ENGINE_SPEC = "aceteam-workflow-engine==2.0.0rc22";
+export { ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC } from "./runtime-versions.js";
 export function getManagedVenvDir(configVenv?: string): string {
   const aceDir = join(homedir(), ".ace");
   const legacyDir = join(aceDir, "venv");
-  const previousManagedDir = join(aceDir, "venv-workflow2-rc20");
-  return configVenv && configVenv !== legacyDir && configVenv !== previousManagedDir
-    ? configVenv : join(aceDir, "venv-workflow2-rc22");
+  const previousManagedDir = configVenv && dirname(configVenv) === aceDir &&
+    /^venv-workflow2-rc\d+$/.test(basename(configVenv));
+  return configVenv && configVenv !== legacyDir && !previousManagedDir
+    ? configVenv : join(aceDir, MANAGED_VENV_DIRNAME);
 }
 const UV_INSTALLER_SHA256 = {
   win32: "00b69ae502ad6a6c5af9d606559a29f218374f086cafa89bc2f6408a1f3e24b5",

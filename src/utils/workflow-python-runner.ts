@@ -1,3 +1,5 @@
+import { ACETEAM_NODES_VERSION, WORKFLOW_ENGINE_VERSION } from "./runtime-versions.js";
+
 /** The published node package is a node source, so Ace supplies the local CLI boundary. */
 export const WORKFLOW_PYTHON_RUNNER = String.raw`
 import asyncio
@@ -6,8 +8,8 @@ import json
 import sys
 from pathlib import Path
 
-ENGINE_VERSION = "2.0.0rc22"
-NODES_VERSION = "0.8.0"
+ENGINE_VERSION = "${WORKFLOW_ENGINE_VERSION}"
+NODES_VERSION = "${ACETEAM_NODES_VERSION}"
 
 
 def emit(value):

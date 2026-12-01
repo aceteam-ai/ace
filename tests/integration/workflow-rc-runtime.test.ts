@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { isAceteamNodesReady, listNodes, runWorkflow, validateWorkflow } from "../../src/utils/python.js";
 import { getTemplateById, TEMPLATES } from "../../src/templates/index.js";
 import { BUILTIN_PATTERNS } from "../../src/patterns/index.js";
+import { WORKFLOW_PYTHON_RUNNER } from "../../src/utils/workflow-python-runner.js";
 
 const python = process.env.ACE_RC_PROOF_PYTHON;
 const originalPythonPath = process.env.PYTHONPATH;
@@ -35,7 +36,7 @@ describe("pinned workflow-engine example set", () => {
 });
 
 describe.skipIf(!python)("published workflow-engine 2.0 RC boundary", () => {
-  it("preserves rc22 Decimal JSON numbers at the Ace output boundary", () => {
+  it("preserves rc22 Decimal JSON numbers in JSONValue serialization", () => {
     const script = [
       "import json",
       "from decimal import Decimal",
@@ -48,6 +49,26 @@ describe.skipIf(!python)("published workflow-engine 2.0 RC boundary", () => {
     expect(typeof result.ordinary).toBe("number");
     expect(JSON.stringify(result)).toContain('"ordinary":12.5');
     expect(result.precise).toBe("1.0000000000000000000000001");
+  });
+
+  it("rejects an older engine in the actual readiness probe", () => {
+    const olderEngine = [
+      "import importlib.metadata",
+      "original_version = importlib.metadata.version",
+      "def old_engine_version(name):",
+      "    if name == 'aceteam-workflow-engine':",
+      "        return '2.0.0rc20'",
+      "    return original_version(name)",
+      "importlib.metadata.version = old_engine_version",
+      WORKFLOW_PYTHON_RUNNER,
+    ].join("\n");
+    try {
+      execFileSync(python!, ["-c", olderEngine, "probe"], { encoding: "utf8" });
+      throw new Error("The readiness probe accepted an older engine");
+    } catch (error) {
+      if (!(error instanceof Error) || !("stdout" in error)) throw error;
+      expect(JSON.parse(String(error.stdout))).toEqual({ ready: false });
+    }
   });
 
   it("validates every bundled task and example against the pinned engine", async () => {
