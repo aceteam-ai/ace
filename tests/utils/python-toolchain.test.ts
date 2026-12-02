@@ -268,6 +268,52 @@ describe("createVenv", () => {
 });
 
 describe("setupVenv", () => {
+  it("refuses a missing configured custom directory before creating anything", async () => {
+    await withTempHome(async (home) => {
+      const custom = join(home, "missing-custom-venv");
+      mockExecFileSync.mockImplementation(() => { throw new Error("ENOENT"); });
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+
+      await expect(setupVenv("/usr/bin/python3", custom)).rejects.toThrow(
+        /read-only.*Python 3\.12\+.*venv_dir in ~\/\.ace\/config\.yaml/
+      );
+
+      expect(mockExecFileSync).toHaveBeenCalledTimes(1);
+      expect(mockExecFileSync).toHaveBeenCalledWith(getVenvPythonPath(custom), ["--version"], expect.any(Object));
+      expect(mockWhich).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      await expect(readFile(join(custom, "pyvenv.cfg"))).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
+  it("refuses a custom Python 3.12 environment without the pinned runtime", async () => {
+    await withTempHome(async (home) => {
+      const custom = join(home, "custom-venv");
+      const marker = join(custom, "user-package-marker");
+      await mkdir(join(custom, "bin"), { recursive: true });
+      await writeFile(join(custom, "bin", "python"), "");
+      await writeFile(marker, "keep");
+      mockExecFileSync.mockReturnValue("Python 3.12.4\n");
+      vi.mocked(spawn).mockImplementation(() => {
+        const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> };
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = vi.fn();
+        queueMicrotask(() => child.emit("close", 1));
+        return child as unknown as ReturnType<typeof spawn>;
+      });
+
+      await expect(setupVenv("/usr/bin/python3", custom)).rejects.toThrow(
+        /read-only and lacks the required runtime.*Ace will not install packages.*venv_dir in ~\/\.ace\/config\.yaml/
+      );
+
+      expect(mockExecFileSync).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(mockWhich).not.toHaveBeenCalled();
+      expect(await readFile(marker, "utf8")).toBe("keep");
+    });
+  });
+
   it("leaves a configured custom environment untouched during init setup", async () => {
     await withTempHome(async (home) => {
       const custom = join(home, "custom-venv");
