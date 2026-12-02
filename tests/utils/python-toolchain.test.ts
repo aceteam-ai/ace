@@ -136,14 +136,14 @@ describe("installAceteamNodes", () => {
   it("uses one version source for the install, managed directory, and readiness probe", () => {
     expect(WORKFLOW_ENGINE_SPEC).toBe(`aceteam-workflow-engine==${WORKFLOW_ENGINE_VERSION}`);
     expect(ACETEAM_NODES_SPEC).toBe(`aceteam-nodes[llm]==${ACETEAM_NODES_VERSION}`);
-    expect(MANAGED_VENV_DIRNAME).toBe(`venv-workflow2-${WORKFLOW_ENGINE_VERSION.match(/rc\d+$/)?.[0]}`);
+    expect(MANAGED_VENV_DIRNAME).toBe(`venv-workflow2-${WORKFLOW_ENGINE_VERSION.match(/rc\d+$/)?.[0] ?? WORKFLOW_ENGINE_VERSION}`);
     expect(WORKFLOW_PYTHON_RUNNER).toContain(`ENGINE_VERSION = "${WORKFLOW_ENGINE_VERSION}"`);
     expect(WORKFLOW_PYTHON_RUNNER).toContain(`NODES_VERSION = "${ACETEAM_NODES_VERSION}"`);
   });
   it("migrates saved rc20 init config and installs with pip when uv is unavailable", async () => {
     mockWhich.mockRejectedValue(new Error("not found"));
     const oldDir = join(homedir(), ".ace", "venv-workflow2-rc20");
-    const currentDir = join(homedir(), ".ace", "venv-workflow2-rc22");
+    const currentDir = join(homedir(), ".ace", MANAGED_VENV_DIRNAME);
     vi.mocked(loadConfig).mockReturnValue({ venv_dir: oldDir });
 
     const selected = getManagedVenvDir(loadConfig().venv_dir);
@@ -158,18 +158,22 @@ describe("installAceteamNodes", () => {
     );
     expect(mockExecFileSync).toHaveBeenCalledWith(
       venvPython,
-      ["-m", "pip", "install", "aceteam-nodes[llm]==0.8.0", "aceteam-workflow-engine==2.0.0rc22"],
+      ["-m", "pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC],
       { stdio: ["ignore", "inherit", "inherit"] }
     );
   });
 
-  it("treats any previous managed RC directory as managed but preserves custom paths", () => {
+  it("treats RC and GA workflow directories as managed but preserves custom paths", () => {
     const aceDir = join(homedir(), ".ace");
-    const current = join(aceDir, "venv-workflow2-rc22");
+    const current = join(aceDir, MANAGED_VENV_DIRNAME);
+    expect(getManagedVenvDir(join(aceDir, MANAGED_VENV_DIRNAME))).toBe(current);
     expect(getManagedVenvDir(join(aceDir, "venv-workflow2-rc1"))).toBe(current);
     expect(getManagedVenvDir(join(aceDir, "venv-workflow2-rc999"))).toBe(current);
+    expect(getManagedVenvDir(join(aceDir, "venv-workflow2-2.0.0"))).toBe(current);
+    expect(getManagedVenvDir(join(aceDir, "venv-workflow2-1.9.0"))).toBe(current);
     expect(getManagedVenvDir(join(aceDir, "custom-rc20"))).toBe(join(aceDir, "custom-rc20"));
     expect(getManagedVenvDir(join(aceDir, "nested", "venv-workflow2-rc20"))).toBe(join(aceDir, "nested", "venv-workflow2-rc20"));
+    expect(getManagedVenvDir(join(aceDir, "nested", "venv-workflow2-1.9.0"))).toBe(join(aceDir, "nested", "venv-workflow2-1.9.0"));
   });
 
   it("uses uv pip install when uv is available", async () => {
@@ -179,20 +183,20 @@ describe("installAceteamNodes", () => {
 
     expect(mockExecFileSync).toHaveBeenCalledWith(
       "/usr/bin/uv",
-      ["pip", "install", "aceteam-nodes[llm]==0.8.0", "aceteam-workflow-engine==2.0.0rc22", "--python", "/home/user/.ace/venv/bin/python"],
+      ["pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC, "--python", "/home/user/.ace/venv/bin/python"],
       { stdio: ["ignore", "inherit", "inherit"] }
     );
   });
 
   it("installs through pip in the new managed RC venv when uv is unavailable", async () => {
     mockWhich.mockRejectedValue(new Error("not found"));
-    const managedPython = getVenvPythonPath(join(homedir(), ".ace", "venv-workflow2-rc22"));
+    const managedPython = getVenvPythonPath(join(homedir(), ".ace", MANAGED_VENV_DIRNAME));
 
     await installAceteamNodes(managedPython);
 
     expect(mockExecFileSync).toHaveBeenCalledWith(
       managedPython,
-      ["-m", "pip", "install", "aceteam-nodes[llm]==0.8.0", "aceteam-workflow-engine==2.0.0rc22"],
+      ["-m", "pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC],
       { stdio: ["ignore", "inherit", "inherit"] }
     );
   });

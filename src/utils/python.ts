@@ -7,23 +7,18 @@ import { basename, dirname, join } from "node:path";
 import which from "which";
 import { loadConfig } from "./config.js";
 import { WORKFLOW_PYTHON_RUNNER } from "./workflow-python-runner.js";
-import { ACETEAM_NODES_SPEC, MANAGED_VENV_DIRNAME, WORKFLOW_ENGINE_SPEC } from "./runtime-versions.js";
+import { ACETEAM_NODES_SPEC, MANAGED_VENV_DIRNAME, UV_INSTALLER_SHA256, UV_VERSION, WORKFLOW_ENGINE_SPEC, isManagedWorkflowVenvDirName } from "./runtime-versions.js";
 
-export const UV_VERSION = "0.12.12";
 export { ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC } from "./runtime-versions.js";
+export { UV_VERSION } from "./runtime-versions.js";
 export function getManagedVenvDir(configVenv?: string): string {
   const aceDir = join(homedir(), ".ace");
   const legacyDir = join(aceDir, "venv");
   const previousManagedDir = configVenv && dirname(configVenv) === aceDir &&
-    /^venv-workflow2-rc\d+$/.test(basename(configVenv));
+    isManagedWorkflowVenvDirName(basename(configVenv));
   return configVenv && configVenv !== legacyDir && !previousManagedDir
     ? configVenv : join(aceDir, MANAGED_VENV_DIRNAME);
 }
-const UV_INSTALLER_SHA256 = {
-  win32: "00b69ae502ad6a6c5af9d606559a29f218374f086cafa89bc2f6408a1f3e24b5",
-  default: "f4f45f7f5f213d96efc1978b8772b2c037d495d9161ffa7468f8167c6b031033",
-} as const;
-
 export interface OperationOptions {
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
