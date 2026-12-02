@@ -19,7 +19,8 @@ vi.mock("../../src/utils/config.js", () => ({
   getConfigPath: vi.fn(() => "/unused/config.yaml"),
 }));
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import which from "which";
@@ -87,6 +88,29 @@ describe("findPython", () => {
 });
 
 describe("createVenv", () => {
+  it("preserves an existing custom environment and refuses to run uv for either call path", async () => {
+    const scratch = await mkdtemp(join(process.cwd(), ".venv-safety-"));
+    const customVenv = join(scratch, "custom-venv");
+    const marker = join(customVenv, "user-package-marker");
+    try {
+      await mkdir(customVenv);
+      await writeFile(marker, "keep this package");
+
+      await expect(createVenv(null, customVenv, { onProgress: vi.fn() })).rejects.toThrow(
+        "Refusing to replace existing unmanaged Python environment"
+      );
+      await expect(createVenv(null, customVenv)).rejects.toThrow(
+        "Refusing to replace existing unmanaged Python environment"
+      );
+
+      expect(await readFile(marker, "utf8")).toBe("keep this package");
+      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+
   it("uses uv venv when uv is available with python path", async () => {
     mockWhich.mockResolvedValue("/usr/bin/uv" as never);
 

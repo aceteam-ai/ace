@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import which from "which";
@@ -181,10 +181,19 @@ export async function isAceteamNodesReady(pythonPath: string, signal?: AbortSign
 
 
 export async function createVenv(pythonPath: string | null, venvDir: string, options?: OperationOptions): Promise<void> {
+  const existing = await lstat(venvDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const managed = dirname(venvDir) === join(homedir(), ".ace") &&
+    isManagedWorkflowVenvDirName(basename(venvDir));
+  if (existing && (!managed || existing.isSymbolicLink())) {
+    throw new Error(`Refusing to replace existing unmanaged Python environment at ${venvDir}. Choose an Ace-managed environment instead.`);
+  }
   const uvPath = options ? await ensureUv(options) : await findUv();
   if (uvPath) {
     const args = ["venv", venvDir, "--python", pythonPath ?? "3.12"];
-    if (options && existsSync(venvDir)) args.push("--clear");
+    if (options && existing) args.push("--clear");
     if (!options) { execFileSync(uvPath, args, { stdio: "pipe" }); return; }
     options.onProgress?.("Creating managed Python 3.12 environment");
     const result = await runProcess(uvPath, args, options);
