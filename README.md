@@ -206,6 +206,8 @@ The TypeScript CLI handles file validation, Python detection, and output formatt
 
 Ace reuses an available uv installation or downloads its pinned official installer (0.12.12), checks its SHA-256 digest, and installs it under `~/.ace/bin`. The managed v2 environment pins `aceteam-nodes[llm]==0.8.0` and the latest published workflow-engine RC validated here, `aceteam-workflow-engine==2.0.0rc22`. Ace runs the engine directly because the nodes package now supplies entry points rather than a CLI. The older `~/.ace/venv` remains separate from the new `~/.ace/venv-workflow2-rc22`. Runtime setup is unnecessary for browsing, offline samples, or native harness sessions.
 
+If `venv_dir` in `~/.ace/config.yaml` points to a custom virtual environment, Ace treats it as read-only. It checks for Python 3.12+ and the pinned runtime before running a workflow. If the runtime is missing or has the wrong version, Ace stops with instructions to use a compatible custom environment or remove `venv_dir` to use its managed environment. `ace init` applies the same check and does not install packages into a custom environment.
+
 ## Commands
 
 ### `ace init`

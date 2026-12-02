@@ -74,6 +74,9 @@ describe("init lifecycle", () => {
       mockExecFileSync.mockReturnValue("Python 3.12.3\n");
       const version = getPythonVersion("/usr/bin/python3");
       expect(version).toEqual({ major: 3, minor: 12, patch: 3 });
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        "/usr/bin/python3", ["--version"], expect.objectContaining({ timeout: 5_000 })
+      );
     });
 
     it("returns null for invalid output", () => {

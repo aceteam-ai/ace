@@ -7,6 +7,8 @@ import {
   getVenvPythonPath,
   installAceteamNodes,
   isAceteamNodesReady,
+  isCustomVenvDir,
+  verifyCustomVenv,
   type OperationOptions,
 } from "./python.js";
 
@@ -38,6 +40,12 @@ async function bootstrap(options: OperationOptions): Promise<string> {
   const config = loadConfig();
   const venvDir = getManagedVenvDir(config.venv_dir);
   const managedPython = getVenvPythonPath(venvDir);
+
+  if (isCustomVenvDir(config.venv_dir)) {
+    const customPython = await verifyCustomVenv(venvDir, options.signal);
+    saveConfig({ ...config, python_path: customPython, venv_dir: venvDir });
+    return customPython;
+  }
 
   if (await ready(config.python_path, options.signal)) return config.python_path!;
   if (await ready(managedPython, options.signal)) {
@@ -93,7 +101,7 @@ function joinFlight(flight: BootstrapFlight, options: OperationOptions): Promise
 export async function ensurePython(options: OperationOptions = {}): Promise<string> {
   if (options.signal?.aborted) throw abortError();
   const config = loadConfig();
-  if (await ready(config.python_path, options.signal)) return config.python_path!;
+  if (!isCustomVenvDir(config.venv_dir) && await ready(config.python_path, options.signal)) return config.python_path!;
 
   if (!inFlight) {
     const controller = new AbortController();
