@@ -16,6 +16,12 @@ function isManagedVenvDir(venvDir: string): boolean {
     isManagedWorkflowVenvDirName(basename(venvDir));
 }
 
+export function isCustomVenvDir(configVenv?: string): boolean {
+  if (!configVenv) return false;
+  const selected = resolve(configVenv);
+  return selected !== join(homedir(), ".ace", "venv") && !isManagedVenvDir(selected);
+}
+
 function unmanagedVenvError(venvDir: string, version?: PythonVersion | null): Error {
   const detected = version ? ` It runs Python ${version.major}.${version.minor}.${version.patch};` : "";
   return new Error(
@@ -27,10 +33,8 @@ function unmanagedVenvError(venvDir: string, version?: PythonVersion | null): Er
 
 export function getManagedVenvDir(configVenv?: string): string {
   const aceDir = join(homedir(), ".ace");
-  const legacyDir = join(aceDir, "venv");
-  const previousManagedDir = configVenv && isManagedVenvDir(configVenv);
-  return configVenv && configVenv !== legacyDir && !previousManagedDir
-    ? configVenv : join(aceDir, MANAGED_VENV_DIRNAME);
+  return isCustomVenvDir(configVenv)
+    ? resolve(configVenv!) : join(aceDir, MANAGED_VENV_DIRNAME);
 }
 export interface OperationOptions {
   signal?: AbortSignal;
@@ -151,7 +155,7 @@ export interface PythonVersion { major: number; minor: number; patch: number }
 
 export function getPythonVersion(pythonPath: string): PythonVersion | null {
   try {
-    const text = execFileSync(pythonPath, ["--version"], { encoding: "utf-8" }).trim();
+    const text = execFileSync(pythonPath, ["--version"], { encoding: "utf-8", timeout: 5_000 }).trim();
     const match = text.match(/Python (\d+)\.(\d+)\.(\d+)/);
     return match ? { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) } : null;
   } catch { return null; }
@@ -183,13 +187,31 @@ export function isAceteamNodesInstalled(pythonPath: string): boolean {
 
 export async function isAceteamNodesReady(pythonPath: string, signal?: AbortSignal): Promise<boolean> {
   try {
-    const result = await runProcess(pythonPath, ["-c", WORKFLOW_PYTHON_RUNNER, "probe"], { signal });
+    const result = await runProcess(pythonPath, ["-c", WORKFLOW_PYTHON_RUNNER, "probe"], {
+      signal,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
     if (result.code !== 0) return false;
     return (JSON.parse(result.stdout) as { ready?: boolean }).ready === true;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") throw error;
     return false;
   }
+}
+
+/** A configured custom venv is a caller-owned dependency, never an install target. */
+export async function verifyCustomVenv(venvDir: string, signal?: AbortSignal): Promise<string> {
+  const pythonPath = getVenvPythonPath(venvDir);
+  const version = getPythonVersion(pythonPath);
+  const guidance = "Set venv_dir in ~/.ace/config.yaml to a compatible environment, or remove it to use Ace's managed environment.";
+  if (version?.major !== 3 || version.minor < 12) {
+    const detected = version ? `Python ${version.major}.${version.minor}.${version.patch}` : "an unavailable Python executable";
+    throw new Error(`Custom Python environment at ${venvDir} is read-only and has ${detected}; Ace needs Python 3.12+. ${guidance}`);
+  }
+  if (!await isAceteamNodesReady(pythonPath, signal)) {
+    throw new Error(`Custom Python environment at ${venvDir} is read-only and lacks the required runtime (${WORKFLOW_ENGINE_SPEC} and ${ACETEAM_NODES_SPEC}), or its imports failed. Ace will not install packages into it. ${guidance}`);
+  }
+  return pythonPath;
 }
 
 
@@ -202,6 +224,9 @@ export async function createVenv(pythonPath: string | null, venvDir: string, opt
   const managed = isManagedVenvDir(venvDir);
   // lstat does not follow the last path component, so a symlink is not a directory here.
   if (existing && !existing.isDirectory()) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing to replace Python environment at ${venvDir}: the directory is a symlink.`);
+    }
     throw unmanagedVenvError(venvDir);
   }
   if (existing && !managed && (await readdir(venvDir)).length > 0) {
@@ -224,6 +249,18 @@ export async function createVenv(pythonPath: string | null, venvDir: string, opt
 }
 
 export async function installAceteamNodes(pythonPath: string, options?: OperationOptions): Promise<void> {
+  pythonPath = resolve(pythonPath);
+  const venvDir = dirname(dirname(pythonPath));
+  if (!isManagedVenvDir(venvDir)) {
+    throw new Error(`Refusing to install the Ace runtime into an unmanaged Python environment at ${venvDir}. Custom environments are read-only; remove venv_dir from ~/.ace/config.yaml to use the managed environment.`);
+  }
+  const target = await lstat(venvDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (target?.isSymbolicLink()) {
+    throw new Error(`Refusing to install into the managed environment at ${venvDir}: the directory is a symlink.`);
+  }
   const uvPath = options ? await ensureUv(options) : await findUv();
   if (uvPath) {
     const args = ["pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC, "--python", pythonPath];
@@ -233,16 +270,10 @@ export async function installAceteamNodes(pythonPath: string, options?: Operatio
     if (result.code !== 0) throw new Error(result.stderr.trim() || "Could not install the Ace workflow runtime");
     return;
   }
-  const managedVenv = getManagedVenvDir(loadConfig().venv_dir);
-  if (pythonPath === getVenvPythonPath(managedVenv)) {
-    // Explicit `ace init` may create the managed venv with stdlib first.
-    execFileSync(pythonPath, ["-m", "pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC], {
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-    return;
-  }
-  // Never mutate a system or otherwise unmanaged interpreter.
-  throw new Error("uv is required to install the managed Ace runtime");
+  // Explicit `ace init` may create a managed venv with stdlib first.
+  execFileSync(pythonPath, ["-m", "pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC], {
+    stdio: ["ignore", "inherit", "inherit"],
+  });
 }
 
 export interface RunResult {

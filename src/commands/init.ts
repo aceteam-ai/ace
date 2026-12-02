@@ -17,6 +17,8 @@ import {
   isVenvValid,
   installAceteamNodes,
   isAceteamNodesInstalled,
+  isCustomVenvDir,
+  verifyCustomVenv,
 } from "../utils/python.js";
 import { confirm } from "@inquirer/prompts";
 import { detectProvider, providerLabel } from "../utils/provider-detect.js";
@@ -84,6 +86,9 @@ export async function setupVenv(
   systemPython: string | null,
   venvDir: string = DEFAULT_VENV_DIR
 ): Promise<{ venvDir: string; venvPython: string }> {
+  if (isCustomVenvDir(venvDir)) {
+    return { venvDir, venvPython: await verifyCustomVenv(venvDir) };
+  }
   if (isVenvValid(venvDir)) {
     return { venvDir, venvPython: getVenvPythonPath(venvDir) };
   }
@@ -139,8 +144,19 @@ export const initCommand = new Command("init")
 
     const config = existsSync(configPath) ? loadConfig() : {};
     const venvDir = getManagedVenvDir(config.venv_dir);
+    const customVenv = isCustomVenvDir(config.venv_dir);
 
-    if (isVenvValid(venvDir)) {
+    if (customVenv) {
+      try {
+        config.python_path = (await setupVenv(systemPython, venvDir)).venvPython;
+        config.venv_dir = venvDir;
+        output.success(`Verified read-only custom venv: ${venvDir}`);
+      } catch (err) {
+        output.error(err instanceof Error ? err.message : String(err));
+        rl.close();
+        process.exit(1);
+      }
+    } else if (isVenvValid(venvDir)) {
       const venvPython = getVenvPythonPath(venvDir);
       output.success(`Existing venv: ${venvDir}`);
       config.venv_dir = venvDir;
@@ -166,7 +182,7 @@ export const initCommand = new Command("init")
 
     const venvPython = config.python_path!;
 
-    if (isAceteamNodesInstalled(venvPython)) {
+    if (customVenv || isAceteamNodesInstalled(venvPython)) {
       output.success("aceteam-nodes is installed");
     } else {
       const method = hasUv ? "uv" : "pip";

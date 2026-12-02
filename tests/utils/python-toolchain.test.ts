@@ -37,6 +37,8 @@ import {
   installAceteamNodes,
   getVenvPythonPath,
   getManagedVenvDir,
+  isCustomVenvDir,
+  verifyCustomVenv,
 } from "../../src/utils/python.js";
 
 const mockExecFileSync = vi.mocked(execFileSync);
@@ -46,6 +48,19 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(loadConfig).mockReturnValue({});
 });
+
+async function withTempHome(run: (home: string) => Promise<void>): Promise<void> {
+  const scratch = await mkdtemp(join(tmpdir(), "ace-venv-test-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = scratch;
+  try {
+    await run(scratch);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 describe("findUv", () => {
   it("returns uv path when found", async () => {
@@ -90,19 +105,6 @@ describe("findPython", () => {
 });
 
 describe("createVenv", () => {
-  async function withTempHome(run: (home: string) => Promise<void>): Promise<void> {
-    const scratch = await mkdtemp(join(tmpdir(), "ace-venv-test-"));
-    const previousHome = process.env.HOME;
-    process.env.HOME = scratch;
-    try {
-      await run(scratch);
-    } finally {
-      if (previousHome === undefined) delete process.env.HOME;
-      else process.env.HOME = previousHome;
-      await rm(scratch, { recursive: true, force: true });
-    }
-  }
-
   function mockUvSpawn(): void {
     vi.mocked(spawn).mockImplementation(() => {
       const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> };
@@ -180,7 +182,7 @@ describe("createVenv", () => {
       await symlink(target, managed, "dir");
       mockUvSpawn();
 
-      await expect(createVenv(null, `${managed}/`, { onProgress: vi.fn() })).rejects.toThrow("Refusing to replace existing unmanaged Python environment");
+      await expect(createVenv(null, `${managed}/`, { onProgress: vi.fn() })).rejects.toThrow("the directory is a symlink");
       expect(spawn).not.toHaveBeenCalled();
     });
   });
@@ -265,6 +267,25 @@ describe("createVenv", () => {
   });
 });
 
+describe("setupVenv", () => {
+  it("leaves a configured custom environment untouched during init setup", async () => {
+    await withTempHome(async (home) => {
+      const custom = join(home, "custom-venv");
+      const marker = join(custom, "user-package-marker");
+      await mkdir(custom);
+      await writeFile(marker, "keep");
+      mockExecFileSync.mockReturnValue("Python 3.11.9\n");
+
+      await expect(setupVenv("/usr/bin/python3", custom)).rejects.toThrow(/Python 3\.11\.9; Ace needs Python 3\.12\+/);
+
+      expect(await readFile(marker, "utf8")).toBe("keep");
+      expect(mockExecFileSync.mock.calls.every(([, args]) => Array.isArray(args) && args[0] === "--version")).toBe(true);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(mockWhich).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe("installAceteamNodes", () => {
   it("uses one version source for the install, managed directory, and readiness probe", () => {
     expect(WORKFLOW_ENGINE_SPEC).toBe(`aceteam-workflow-engine==${WORKFLOW_ENGINE_VERSION}`);
@@ -308,18 +329,26 @@ describe("installAceteamNodes", () => {
     expect(getManagedVenvDir(join(aceDir, "custom-rc20"))).toBe(join(aceDir, "custom-rc20"));
     expect(getManagedVenvDir(join(aceDir, "nested", "venv-workflow2-rc20"))).toBe(join(aceDir, "nested", "venv-workflow2-rc20"));
     expect(getManagedVenvDir(join(aceDir, "nested", "venv-workflow2-1.9.0"))).toBe(join(aceDir, "nested", "venv-workflow2-1.9.0"));
+    expect(isCustomVenvDir(join(aceDir, MANAGED_VENV_DIRNAME))).toBe(false);
+    expect(isCustomVenvDir(join(aceDir, "venv"))).toBe(false);
+    expect(isCustomVenvDir(join(aceDir, "custom-rc20"))).toBe(true);
+    expect(getManagedVenvDir(`${aceDir}/nested/../${MANAGED_VENV_DIRNAME}/`)).toBe(current);
+    expect(getManagedVenvDir(`${aceDir}/nested/../custom-rc20/`)).toBe(join(aceDir, "custom-rc20"));
   });
 
   it("uses uv pip install when uv is available", async () => {
-    mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+    await withTempHome(async (home) => {
+      const managedPython = getVenvPythonPath(join(home, ".ace", MANAGED_VENV_DIRNAME));
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
 
-    await installAceteamNodes("/home/user/.ace/venv/bin/python");
+      await installAceteamNodes(managedPython);
 
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      "/usr/bin/uv",
-      ["pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC, "--python", "/home/user/.ace/venv/bin/python"],
-      { stdio: ["ignore", "inherit", "inherit"] }
-    );
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        "/usr/bin/uv",
+        ["pip", "install", ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC, "--python", managedPython],
+        { stdio: ["ignore", "inherit", "inherit"] }
+      );
+    });
   });
 
   it("installs through pip in the new managed RC venv when uv is unavailable", async () => {
@@ -339,8 +368,89 @@ describe("installAceteamNodes", () => {
     mockWhich.mockRejectedValue(new Error("not found"));
 
     await expect(installAceteamNodes("/usr/bin/python3")).rejects.toThrow(
-      "uv is required"
+      "Refusing to install the Ace runtime into an unmanaged Python environment"
     );
     expect(mockExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it("does not change a custom environment even when uv is available", async () => {
+    await withTempHome(async (home) => {
+      const custom = join(home, "custom-venv");
+      const packageDir = join(custom, "lib", "site-packages");
+      const marker = join(packageDir, "user-package.dist-info");
+      await mkdir(packageDir, { recursive: true });
+      await writeFile(marker, "installed by user");
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+
+      await expect(installAceteamNodes(getVenvPythonPath(custom))).rejects.toThrow("Custom environments are read-only");
+
+      expect(await readFile(marker, "utf8")).toBe("installed by user");
+      expect(mockWhich).not.toHaveBeenCalled();
+      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses a managed-name symlink before invoking uv", async () => {
+    await withTempHome(async (home) => {
+      const target = join(home, "custom-venv");
+      const managed = join(home, ".ace", MANAGED_VENV_DIRNAME);
+      await mkdir(target);
+      await mkdir(join(home, ".ace"));
+      await symlink(target, managed, "dir");
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+
+      await expect(installAceteamNodes(getVenvPythonPath(managed))).rejects.toThrow("the directory is a symlink");
+      expect(mockWhich).not.toHaveBeenCalled();
+      expect(mockExecFileSync).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("verifyCustomVenv", () => {
+  function mockProbe(ready: boolean): void {
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> };
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      queueMicrotask(() => {
+        child.stdout.write(JSON.stringify({ ready }));
+        child.emit("close", ready ? 0 : 1);
+      });
+      return child as unknown as ReturnType<typeof spawn>;
+    });
+  }
+
+  it("accepts a compatible pinned runtime without installing", async () => {
+    const custom = "/custom/venv";
+    mockExecFileSync.mockReturnValue("Python 3.12.4\n");
+    mockProbe(true);
+
+    await expect(verifyCustomVenv(custom)).resolves.toBe(getVenvPythonPath(custom));
+
+    expect(mockExecFileSync).toHaveBeenCalledWith(getVenvPythonPath(custom), ["--version"], expect.objectContaining({ timeout: 5_000 }));
+    expect(spawn).toHaveBeenCalledWith(getVenvPythonPath(custom), ["-c", WORKFLOW_PYTHON_RUNNER, "probe"], expect.objectContaining({
+      env: expect.objectContaining({ PYTHONDONTWRITEBYTECODE: "1" }),
+    }));
+    expect(mockWhich).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing or wrong pinned runtime without installing", async () => {
+    mockExecFileSync.mockReturnValue("Python 3.12.4\n");
+    mockProbe(false);
+
+    await expect(verifyCustomVenv("/custom/venv")).rejects.toThrow(WORKFLOW_ENGINE_SPEC);
+
+    expect(mockExecFileSync.mock.calls.every(([, args]) => Array.isArray(args) && args[0] === "--version")).toBe(true);
+    expect(mockWhich).not.toHaveBeenCalled();
+  });
+
+  it("rejects an older Python before probing packages", async () => {
+    mockExecFileSync.mockReturnValue("Python 3.11.9\n");
+
+    await expect(verifyCustomVenv("/custom/venv")).rejects.toThrow(/Python 3\.11\.9; Ace needs Python 3\.12\+/);
+
+    expect(spawn).not.toHaveBeenCalled();
   });
 });
