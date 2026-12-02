@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 - 2026-12-02
+
+### Local workflow runtime safety
+
+- Harden pinned-runtime CI and managed environment migration (#69).
+- Never replace an unmanaged virtual environment. For a custom environment using Python below 3.12, report the detected version and how to select the managed environment (#71).
+- Treat custom virtual environments as read-only: verify the pinned runtime without installing packages, and show the `venv_dir` configuration hint when it is missing or mismatched (#73).
+
 ## 0.6.0 - 2026-11-24
 
 ### Local workflow runtime
