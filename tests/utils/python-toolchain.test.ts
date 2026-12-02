@@ -20,8 +20,10 @@ vi.mock("../../src/utils/config.js", () => ({
 }));
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import which from "which";
 import { loadConfig } from "../../src/utils/config.js";
@@ -88,71 +90,178 @@ describe("findPython", () => {
 });
 
 describe("createVenv", () => {
-  it("preserves an existing custom environment and refuses to run uv for either call path", async () => {
-    const scratch = await mkdtemp(join(process.cwd(), ".venv-safety-"));
-    const customVenv = join(scratch, "custom-venv");
-    const marker = join(customVenv, "user-package-marker");
+  async function withTempHome(run: (home: string) => Promise<void>): Promise<void> {
+    const scratch = await mkdtemp(join(tmpdir(), "ace-venv-test-"));
+    const previousHome = process.env.HOME;
+    process.env.HOME = scratch;
     try {
+      await run(scratch);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  function mockUvSpawn(): void {
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> };
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      queueMicrotask(() => child.emit("close", 0));
+      return child as unknown as ReturnType<typeof spawn>;
+    });
+    mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+  }
+
+  it("preserves an existing custom environment and refuses to run uv for either call path", async () => {
+    await withTempHome(async (scratch) => {
+      const customVenv = join(scratch, "custom-venv");
+      const marker = join(customVenv, "user-package-marker");
       await mkdir(customVenv);
       await writeFile(marker, "keep this package");
+      mockExecFileSync.mockReturnValue("Python 3.11.9\n");
 
       await expect(createVenv(null, customVenv, { onProgress: vi.fn() })).rejects.toThrow(
-        "Refusing to replace existing unmanaged Python environment"
+        /runs Python 3\.11\.9; Ace needs Python 3\.12\+.*venv_dir in ~\/\.ace\/config\.yaml/
       );
       await expect(createVenv(null, customVenv)).rejects.toThrow(
         "Refusing to replace existing unmanaged Python environment"
       );
 
       expect(await readFile(marker, "utf8")).toBe("keep this package");
-      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(mockExecFileSync.mock.calls.every(([, args]) => Array.isArray(args) && args[0] === "--version")).toBe(true);
       expect(spawn).not.toHaveBeenCalled();
-    } finally {
-      await rm(scratch, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it("clears an existing current managed environment before recreation", async () => {
+    await withTempHome(async (home) => {
+      const managed = join(home, ".ace", MANAGED_VENV_DIRNAME);
+      await mkdir(managed, { recursive: true });
+      mockUvSpawn();
+
+      await createVenv(null, managed, { onProgress: vi.fn() });
+
+      expect(spawn).toHaveBeenCalledWith("/usr/bin/uv", ["venv", managed, "--python", "3.12", "--clear"], expect.any(Object));
+    });
+  });
+
+  it("clears an existing previous managed release candidate environment", async () => {
+    await withTempHome(async (home) => {
+      const managed = join(home, ".ace", "venv-workflow2-rc20");
+      await mkdir(managed, { recursive: true });
+      mockUvSpawn();
+
+      await createVenv(null, managed, { onProgress: vi.fn() });
+
+      expect(spawn).toHaveBeenCalledWith("/usr/bin/uv", ["venv", managed, "--python", "3.12", "--clear"], expect.any(Object));
+    });
+  });
+
+  it("does not clear a managed environment that does not exist yet", async () => {
+    await withTempHome(async (home) => {
+      const managed = join(home, ".ace", MANAGED_VENV_DIRNAME);
+      mockUvSpawn();
+
+      await createVenv(null, managed, { onProgress: vi.fn() });
+
+      expect(spawn).toHaveBeenCalledWith("/usr/bin/uv", ["venv", managed, "--python", "3.12"], expect.any(Object));
+    });
+  });
+
+  it("refuses a managed-name symlink, including with a trailing slash", async () => {
+    await withTempHome(async (home) => {
+      const managed = join(home, ".ace", MANAGED_VENV_DIRNAME);
+      const target = join(home, "custom-venv");
+      await mkdir(join(home, ".ace"));
+      await mkdir(target);
+      await symlink(target, managed, "dir");
+      mockUvSpawn();
+
+      await expect(createVenv(null, `${managed}/`, { onProgress: vi.fn() })).rejects.toThrow("Refusing to replace existing unmanaged Python environment");
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses a populated managed-name directory outside ~/.ace", async () => {
+    await withTempHome(async (home) => {
+      const outside = join(home, "elsewhere", MANAGED_VENV_DIRNAME);
+      await mkdir(outside, { recursive: true });
+      await writeFile(join(outside, "user-package-marker"), "keep");
+      mockUvSpawn();
+
+      await expect(createVenv(null, outside, { onProgress: vi.fn() })).rejects.toThrow("Refusing to replace existing unmanaged Python environment");
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("permits an empty pre-created custom directory without --clear", async () => {
+    await withTempHome(async (home) => {
+      const custom = join(home, "custom-venv");
+      await mkdir(custom);
+      mockUvSpawn();
+
+      await createVenv(null, custom, { onProgress: vi.fn() });
+
+      expect(spawn).toHaveBeenCalledWith("/usr/bin/uv", ["venv", custom, "--python", "3.12"], expect.any(Object));
+    });
   });
 
   it("uses uv venv when uv is available with python path", async () => {
-    mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+    await withTempHome(async (home) => {
+      const venvDir = join(home, ".ace", "venv");
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
 
-    await createVenv("/usr/bin/python3", "/home/user/.ace/venv");
+      await createVenv("/usr/bin/python3", venvDir);
 
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      "/usr/bin/uv",
-      ["venv", "/home/user/.ace/venv", "--python", "/usr/bin/python3"],
-      { stdio: "pipe" }
-    );
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        "/usr/bin/uv",
+        ["venv", venvDir, "--python", "/usr/bin/python3"],
+        { stdio: "pipe" }
+      );
+    });
   });
 
   it("uses uv venv with --python 3.12 when no python path", async () => {
-    mockWhich.mockResolvedValue("/usr/bin/uv" as never);
+    await withTempHome(async (home) => {
+      const venvDir = join(home, ".ace", "venv");
+      mockWhich.mockResolvedValue("/usr/bin/uv" as never);
 
-    await createVenv(null, "/home/user/.ace/venv");
+      await createVenv(null, venvDir);
 
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      "/usr/bin/uv",
-      ["venv", "/home/user/.ace/venv", "--python", "3.12"],
-      { stdio: "pipe" }
-    );
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        "/usr/bin/uv",
+        ["venv", venvDir, "--python", "3.12"],
+        { stdio: "pipe" }
+      );
+    });
   });
 
   it("falls back to python -m venv when uv unavailable", async () => {
-    mockWhich.mockRejectedValue(new Error("not found"));
+    await withTempHome(async (home) => {
+      const venvDir = join(home, ".ace", "venv");
+      mockWhich.mockRejectedValue(new Error("not found"));
 
-    await createVenv("/usr/bin/python3", "/home/user/.ace/venv");
+      await createVenv("/usr/bin/python3", venvDir);
 
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      "/usr/bin/python3",
-      ["-m", "venv", "/home/user/.ace/venv"],
-      { stdio: "pipe" }
-    );
+      expect(mockExecFileSync).toHaveBeenCalledWith(
+        "/usr/bin/python3",
+        ["-m", "venv", venvDir],
+        { stdio: "pipe" }
+      );
+    });
   });
 
   it("throws when no uv and no python", async () => {
-    mockWhich.mockRejectedValue(new Error("not found"));
+    await withTempHome(async (home) => {
+      mockWhich.mockRejectedValue(new Error("not found"));
 
-    await expect(createVenv(null, "/home/user/.ace/venv")).rejects.toThrow(
-      "No Python found and uv is not installed"
-    );
+      await expect(createVenv(null, join(home, ".ace", "venv"))).rejects.toThrow(
+        "No Python found and uv is not installed"
+      );
+    });
   });
 });
 

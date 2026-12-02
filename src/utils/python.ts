@@ -1,9 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import which from "which";
 import { loadConfig } from "./config.js";
 import { WORKFLOW_PYTHON_RUNNER } from "./workflow-python-runner.js";
@@ -11,11 +11,24 @@ import { ACETEAM_NODES_SPEC, MANAGED_VENV_DIRNAME, UV_INSTALLER_SHA256, UV_VERSI
 
 export { ACETEAM_NODES_SPEC, WORKFLOW_ENGINE_SPEC } from "./runtime-versions.js";
 export { UV_VERSION } from "./runtime-versions.js";
+function isManagedVenvDir(venvDir: string): boolean {
+  return dirname(venvDir) === join(homedir(), ".ace") &&
+    isManagedWorkflowVenvDirName(basename(venvDir));
+}
+
+function unmanagedVenvError(venvDir: string, version?: PythonVersion | null): Error {
+  const detected = version ? ` It runs Python ${version.major}.${version.minor}.${version.patch};` : "";
+  return new Error(
+    `Refusing to replace existing unmanaged Python environment at ${venvDir}.${detected} ` +
+    "Ace needs Python 3.12+. Set venv_dir in ~/.ace/config.yaml to a Python 3.12+ environment, " +
+    "or remove venv_dir to use the managed environment."
+  );
+}
+
 export function getManagedVenvDir(configVenv?: string): string {
   const aceDir = join(homedir(), ".ace");
   const legacyDir = join(aceDir, "venv");
-  const previousManagedDir = configVenv && dirname(configVenv) === aceDir &&
-    isManagedWorkflowVenvDirName(basename(configVenv));
+  const previousManagedDir = configVenv && isManagedVenvDir(configVenv);
   return configVenv && configVenv !== legacyDir && !previousManagedDir
     ? configVenv : join(aceDir, MANAGED_VENV_DIRNAME);
 }
@@ -181,19 +194,23 @@ export async function isAceteamNodesReady(pythonPath: string, signal?: AbortSign
 
 
 export async function createVenv(pythonPath: string | null, venvDir: string, options?: OperationOptions): Promise<void> {
+  venvDir = resolve(venvDir);
   const existing = await lstat(venvDir).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
-  const managed = dirname(venvDir) === join(homedir(), ".ace") &&
-    isManagedWorkflowVenvDirName(basename(venvDir));
-  if (existing && (!managed || existing.isSymbolicLink())) {
-    throw new Error(`Refusing to replace existing unmanaged Python environment at ${venvDir}. Choose an Ace-managed environment instead.`);
+  const managed = isManagedVenvDir(venvDir);
+  // lstat does not follow the last path component, so a symlink is not a directory here.
+  if (existing && !existing.isDirectory()) {
+    throw unmanagedVenvError(venvDir);
+  }
+  if (existing && !managed && (await readdir(venvDir)).length > 0) {
+    throw unmanagedVenvError(venvDir, getPythonVersion(getVenvPythonPath(venvDir)));
   }
   const uvPath = options ? await ensureUv(options) : await findUv();
   if (uvPath) {
     const args = ["venv", venvDir, "--python", pythonPath ?? "3.12"];
-    if (options && existing) args.push("--clear");
+    if (options && existing && managed) args.push("--clear");
     if (!options) { execFileSync(uvPath, args, { stdio: "pipe" }); return; }
     options.onProgress?.("Creating managed Python 3.12 environment");
     const result = await runProcess(uvPath, args, options);
