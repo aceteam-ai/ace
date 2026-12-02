@@ -26,7 +26,7 @@ import which from "which";
 import { loadConfig } from "../../src/utils/config.js";
 import { setupVenv } from "../../src/commands/init.js";
 import { WORKFLOW_PYTHON_RUNNER } from "../../src/utils/workflow-python-runner.js";
-import { ACETEAM_NODES_SPEC, ACETEAM_NODES_VERSION, MANAGED_VENV_DIRNAME, WORKFLOW_ENGINE_SPEC, WORKFLOW_ENGINE_VERSION } from "../../src/utils/runtime-versions.js";
+import { ACETEAM_NODES_SPEC, ACETEAM_NODES_VERSION, MANAGED_VENV_DIRNAME, WORKFLOW_ENGINE_SPEC, WORKFLOW_ENGINE_VERSION, isManagedWorkflowVenvDirName } from "../../src/utils/runtime-versions.js";
 import {
   findUv,
   findPython,
@@ -166,6 +166,7 @@ describe("installAceteamNodes", () => {
   it("treats RC and GA workflow directories as managed but preserves custom paths", () => {
     const aceDir = join(homedir(), ".ace");
     const current = join(aceDir, MANAGED_VENV_DIRNAME);
+    expect(isManagedWorkflowVenvDirName(MANAGED_VENV_DIRNAME)).toBe(true);
     expect(getManagedVenvDir(join(aceDir, MANAGED_VENV_DIRNAME))).toBe(current);
     expect(getManagedVenvDir(join(aceDir, "venv-workflow2-rc1"))).toBe(current);
     expect(getManagedVenvDir(join(aceDir, "venv-workflow2-rc999"))).toBe(current);
