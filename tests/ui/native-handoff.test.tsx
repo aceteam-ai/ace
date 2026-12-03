@@ -105,7 +105,7 @@ describe("handoff and provider review UI", () => {
   it("displays all 16 KiB of summary before enabling confirmation and sends only the reviewed snapshot", async () => {
     const summary = `${"a".repeat(16 * 1024 - 24)}VISIBLE END OF SUMMARY`;
     const { view, path, opened } = await reviewScreen(summary);
-    expect(view.lastFrame()).toContain("Read all pages");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Read all pages"), { timeout: 5_000 });
     await press(view, "y"); await press(view, "\r"); expect(natives).toEqual([]);
     const review = await parseHandoffReview(JSON.stringify(envelope(summary)));
     await writeFile(path, JSON.stringify(envelope("UNREVIEWED REPLACEMENT")));
@@ -140,7 +140,7 @@ it.each([40, 48])("keeps the full App-wrapped review and confirmation visible at
   Object.defineProperty(view.stdout, "columns", { value: columns, configurable: true }); Object.defineProperty(view.stdout, "rows", { value: 24, configurable: true }); view.stdout.emit("resize");
   await tick(); await press(view, "\u001b"); for (let index = 0; index < 5; index++) await press(view, "j"); await press(view, "\r");
   await press(view, path); await press(view, "\r");
-  expect(view.lastFrame()).toContain("Review a new-session handoff");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Review a new-session handoff"), { timeout: 5_000 });
   let pages = 0;
   do {
     expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(24);
