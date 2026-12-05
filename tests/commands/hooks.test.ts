@@ -20,7 +20,8 @@ describe("liveness hook installation", () => {
     const config = JSON.parse(bytes);
     expect(config.hooks.UserPromptSubmit[0].hooks[0].input.presence_interval_s).toBe(300);
     expect(config.hooks.UserPromptSubmit[0].hooks[0].input.name).toBeUndefined();
-    expect(config.hooks.PostToolUse).toEqual([{ hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: harness === "codex" ? 2 : 1.5 }] }]);
+    expect(config.hooks.PostToolUse[0]).toEqual({ hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: harness === "codex" ? 2 : 1.5 }] });
+    expect(config.hooks.PostToolUse[1]).toMatchObject({ matcher: "mcp__aceteam__session_register", hooks: [{ type: "command", timeout: 5 }] });
     expect(config.hooks.Stop[0].hooks[0].input).toMatchObject({ drain: true, format: "hook", idle_on_empty: true });
     for (const groups of Object.values(config.hooks) as { hooks: { tool: string; input: Record<string, unknown> }[] }[][]) {
       for (const group of groups) for (const hook of group.hooks) {
@@ -29,7 +30,8 @@ describe("liveness hook installation", () => {
     }
     if (harness === "codex") {
       expect(config.hooks.SessionEnd).toBeUndefined();
-      expect(Number.isInteger(config.hooks.SessionStart[0].hooks[0].timeout)).toBe(true);
+      expect(config.hooks.SessionStart[0].hooks[0].command).toContain("hooks resume");
+      expect(Number.isInteger(config.hooks.SessionStart[1].hooks[0].timeout)).toBe(true);
     }
     else {
       expect(config.hooks.SessionStart).toBeUndefined();
@@ -77,7 +79,7 @@ describe("liveness hook installation", () => {
   it("registers the Claude session without installing unsupported lifecycle MCP calls", () => {
     const config = livenessHooks("claude-code", "machine", "ace-hooks-accept");
     const registration = config.hooks.UserPromptSubmit[0].hooks[0].input;
-    expect(registration.harness_session_id).toBe("${session_id}");
+    expect(registration.harness_session_id).toBeUndefined();
     expect(registration.name).toBe("ace-hooks-accept");
     expect(config.hooks.SessionStart).toBeUndefined();
     expect(config.hooks.SessionEnd).toBeUndefined();
@@ -103,7 +105,8 @@ describe("liveness hook installation", () => {
     expect((await installHooks("codex", "user", undefined, home, home)).some(line => line.endsWith("add PostToolUse session_heartbeat"))).toBe(true);
     const installed = JSON.parse(await readFile(path, "utf8"));
     expect(installed.hooks.PostToolUse).toContainEqual({ matcher: "Bash", hooks: [observer] });
-    expect(installed.hooks.PostToolUse.filter((group: { matcher?: string }) => !group.matcher)).toEqual(livenessHooks("codex").hooks.PostToolUse);
+    expect(installed.hooks.PostToolUse.filter((group: { matcher?: string }) => !group.matcher)).toEqual([livenessHooks("codex").hooks.PostToolUse[0]]);
+    expect(installed.hooks.PostToolUse.some((group: { matcher?: string }) => group.matcher === "mcp__aceteam__session_register")).toBe(true);
     expect(await installHooks("codex", "user", undefined, home, home)).toEqual([`${path}: no changes`]);
   });
 
@@ -171,7 +174,7 @@ describe("liveness hook installation", () => {
   it("never installs a permission decision hook and binds Claude session identity", () => {
     const config = livenessHooks("claude-code");
     expect(config.hooks.PermissionRequest).toBeUndefined();
-    expect(config.hooks.UserPromptSubmit[0].hooks[0].input.harness_session_id).toBe("${session_id}");
+    expect(config.hooks.UserPromptSubmit[0].hooks[0].input.harness_session_id).toBeUndefined();
     expect(config.hooks.SessionEnd).toBeUndefined();
     expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
   });
@@ -248,9 +251,10 @@ describe("built CLI diagnostic boundary", () => {
     expect(installed.stderr).toBe("");
     const bytes = await readFile(configPath, "utf8");
     const config = JSON.parse(bytes);
-    expect(config.hooks.PostToolUse).toEqual([{
+    expect(config.hooks.PostToolUse[0]).toEqual({
       hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: harness === "codex" ? 2 : 1.5 }],
-    }]);
+    });
+    expect(config.hooks.PostToolUse[1].hooks[0].command).toContain("hooks redeem-claim");
     const status = invoke("status");
     expect(status.status, status.stderr).toBe(0);
     expect(status.stderr).toBe("");

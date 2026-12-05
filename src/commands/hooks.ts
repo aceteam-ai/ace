@@ -1,9 +1,10 @@
 import { Command } from "commander";
 import { readFile, mkdir, writeFile, rename, stat, unlink } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { proofHeader, redeemHook, resumeCodex } from "./lease-custody.js";
 
 type Harness = "claude-code" | "codex";
 type Scope = "user" | "project";
@@ -11,6 +12,7 @@ type JsonObject = Record<string, unknown>;
 type Handler = JsonObject & { type: string; server: string; tool: string; input: JsonObject; timeout: number };
 type Group = JsonObject & { matcher?: string; hooks: JsonObject[] };
 type HookConfig = JsonObject & { hooks: Record<string, Group[]> };
+type CommandHook = JsonObject & { type: "command"; command: string; timeout: number };
 
 class HookConfigError extends Error {}
 
@@ -25,21 +27,23 @@ function bindingLabel(event: string, group: Group, hook: JsonObject): string {
   return `${eventLabel}${matcherLabel}: ${toolLabel}`;
 }
 
-export function livenessHooks(harness: Harness, machine = hostname(), name?: string): HookConfig {
+export function livenessHooks(harness: Harness, machine = hostname(), name?: string, executable = executableCommand(), scope: Scope = "user"): HookConfig {
   const registration: JsonObject = {
     harness, machine, cwd: "${cwd}", permission_mode: "${permission_mode}", presence_interval_s: 300,
-    harness_session_id: "${session_id}",
+    ...(harness === "codex" ? { harness_session_id: "${session_id}" } : {}),
     ...(name ? { name } : {}),
   };
   const handler = (tool: string, input: JsonObject, timeout = 1.5): Handler => ({ type: "mcp_tool", server: "aceteam", tool, input: tool === "session_heartbeat" ? { ...input, format: "hook" } : input, timeout: harness === "codex" ? Math.ceil(timeout) : timeout });
+  const command = (action: "redeem-claim" | "resume", timeout = 5): CommandHook => ({ type: "command", command: `${executable} hooks ${action}${action === "redeem-claim" ? ` --harness ${harness}` : ""} --scope ${scope}`, timeout });
   const group = (hook: Handler, matcher?: string): Group => ({ ...(matcher ? { matcher } : {}), hooks: [hook] });
+  const commandGroup = (hook: CommandHook, matcher?: string): Group => ({ ...(matcher ? { matcher } : {}), hooks: [hook] });
   const hooks: Record<string, Group[]> = {
     UserPromptSubmit: [group(handler("session_heartbeat", { ...registration, state: "busy" }, 3))],
-    PostToolUse: [group(handler("session_heartbeat", { state: "busy" }))],
+    PostToolUse: [group(handler("session_heartbeat", { state: "busy" })), commandGroup(command("redeem-claim"), "mcp__aceteam__session_register")],
     Stop: [group(handler("session_inbox", { drain: true, format: "hook", idle_on_empty: true, ...(harness === "codex" ? { harness_session_id: "${session_id}" } : {}) }, 10))],
   };
   if (harness === "codex") {
-    hooks.SessionStart = [group(handler("session_heartbeat", registration, 3))];
+    hooks.SessionStart = [commandGroup(command("resume", 5)), group(handler("session_heartbeat", registration, 3))];
   } else {
     hooks.PreToolUse = [group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:input", reason: "Waiting for an operator answer" }), "AskUserQuestion")];
     hooks.Notification = [
@@ -67,6 +71,51 @@ function parseConfig(text: string): HookConfig {
     }
   }
   return { ...config, hooks: hooks as Record<string, Group[]> };
+}
+
+function managedCommand(hook: JsonObject, action?: string): boolean {
+  return hook.type === "command" && typeof hook.command === "string" &&
+    new RegExp(`(?:^|\\s)hooks ${action ?? "(?:redeem-claim|resume)"}(?:\\s|$)`).test(hook.command);
+}
+
+function shellQuote(value: string): string { return `'${value.replace(/'/g, "'\\''")}'`; }
+
+function executableCommand(): string { return `${shellQuote(process.execPath)} ${shellQuote(resolve(process.argv[1] ?? "ace"))}`; }
+
+function claudeMcpPath(scope: Scope, home = homedir(), cwd = process.cwd()): string {
+  return scope === "user" ? join(home, ".claude.json") : join(cwd, ".mcp.json");
+}
+
+async function updateHeadersHelper(scope: Scope, home: string | undefined, cwd: string | undefined, command: string, remove = false, dryRun = false): Promise<string[]> {
+  const path = claudeMcpPath(scope, home, cwd);
+  let before: string;
+  try { before = await readFile(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  let config: unknown;
+  try { config = JSON.parse(before); }
+  catch { throw new HookConfigError("MCP configuration is not valid JSON; the file was not changed."); }
+  if (!object(config) || !object(config.mcpServers) || !object(config.mcpServers.aceteam)) return [];
+  const entry = config.mcpServers.aceteam;
+  if (entry.type !== "http" && entry.type !== "sse") return [];
+  const previous = entry.headersHelper;
+  if (typeof previous === "string" && previous !== command && !/\shooks proof-header$/.test(previous)) {
+    throw new HookConfigError("AceTeam MCP server has another headersHelper; the file was not changed.");
+  }
+  if (remove ? previous === undefined : previous === command) return [];
+  if (remove) delete entry.headersHelper;
+  else entry.headersHelper = command;
+  if (!dryRun) {
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx", mode: (await stat(path)).mode & 0o777 });
+      if (await readFile(path, "utf8") !== before) throw new HookConfigError("MCP configuration changed during update; retry.");
+      await rename(temporary, path);
+    } finally { await unlink(temporary).catch(() => {}); }
+  }
+  return [`${path}: ${remove ? "remove" : "set"} aceteam headersHelper${dryRun ? " (dry-run)" : ""}`];
 }
 
 export function mergeHooks(existing: HookConfig, desired: HookConfig): { config: HookConfig; changes: string[] } {
@@ -98,6 +147,26 @@ export function mergeHooks(existing: HookConfig, desired: HookConfig): { config:
     const groups = config.hooks[event] ??= [];
     for (const desiredGroup of desiredGroups) {
       const wanted = desiredGroup.hooks[0];
+      if (wanted.type === "command" && managedCommand(wanted)) {
+        let installed = false;
+        const action = String(wanted.command).includes("hooks resume") ? "resume" : "redeem-claim";
+        for (const group of groups) {
+          if ((group.matcher ?? "") !== (desiredGroup.matcher ?? "")) continue;
+          group.hooks = group.hooks.flatMap(hook => {
+            if (!managedCommand(hook, action)) return [hook];
+            if (installed) { changes.push(`remove duplicate ${event} ${action}`); return []; }
+            installed = true;
+            if (isDeepStrictEqual(hook, wanted)) return [hook];
+            changes.push(`update ${event} ${action}`);
+            return [structuredClone(wanted)];
+          });
+        }
+        if (!installed) {
+          groups.push(structuredClone(desiredGroup));
+          changes.push(`add ${event} ${action}`);
+        }
+        continue;
+      }
       let installed = false;
       for (const group of groups) {
         if ((group.matcher ?? "") !== (desiredGroup.matcher ?? "")) continue;
@@ -150,12 +219,15 @@ export async function installHooks(harness: Harness, scope: Scope, name?: string
   if (name && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) throw new HookConfigError("Name must be lowercase, start with a letter or digit, and contain at most 64 letters, digits, periods, underscores, or hyphens.");
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
-  const { config, changes } = mergeHooks(before.config, livenessHooks(harness, hostname(), name));
-  if (!changes.length && !dryRun) return [`${path}: no changes`];
+  const executable = executableCommand();
+  const { config, changes } = mergeHooks(before.config, livenessHooks(harness, hostname(), name, executable, scope));
+  const helperChanges = harness === "claude-code" ? await updateHeadersHelper(scope, home, cwd, `${executable} hooks proof-header`, false, dryRun) : [];
+  if (!changes.length && !helperChanges.length && !dryRun) return [`${path}: no changes`];
   if (!dryRun && changes.length) await writeConfig(path, before, config);
   return [
     `${path}:${dryRun ? " dry-run, no writes" : ""}`,
     ...(changes.length ? changes.map(change => `  + ${change}`) : ["  no changes"]),
+    ...helperChanges,
     ...(dryRun ? ["Resulting file:", changes.length || !before.text ? `${JSON.stringify(config, null, 2)}\n` : before.text] : []),
   ];
 }
@@ -168,6 +240,10 @@ export async function uninstallHooks(harness: Harness, scope: Scope, home?: stri
   for (const [event, groups] of Object.entries(config.hooks)) {
     config.hooks[event] = groups.flatMap(group => {
       const hooks = group.hooks.filter(hook => {
+        if (managedCommand(hook)) {
+          changes.push(`remove ${event} lease command`);
+          return false;
+        }
         if (hook.type !== "mcp_tool" || hook.server !== "aceteam") return true;
         const label = bindingLabel(event, group, hook);
         changes.push(`remove ${label.replace(": ", " ")}`);
@@ -177,9 +253,10 @@ export async function uninstallHooks(harness: Harness, scope: Scope, home?: stri
     });
     if (!config.hooks[event].length) delete config.hooks[event];
   }
-  if (!changes.length) return [`${path}: no changes`];
-  await writeConfig(path, before, config);
-  return [`${path}:`, ...changes.map(change => `  - ${change}`)];
+  const helperChanges = harness === "claude-code" ? await updateHeadersHelper(scope, home, cwd, `${executableCommand()} hooks proof-header`, true) : [];
+  if (!changes.length && !helperChanges.length) return [`${path}: no changes`];
+  if (changes.length) await writeConfig(path, before, config);
+  return [`${path}:`, ...changes.map(change => `  - ${change}`), ...helperChanges];
 }
 
 export async function hooksStatus(harness: Harness, scope: Scope, home = homedir(), cwd = process.cwd()): Promise<string[]> {
@@ -218,6 +295,32 @@ function scopeOption(value: string): Scope {
   return value;
 }
 export const hooksCommand = new Command("hooks").description("Install and inspect AceTeam harness liveness hooks");
+async function hookInput(): Promise<unknown> {
+  let text = "";
+  for await (const chunk of process.stdin) {
+    text += String(chunk);
+    if (text.length > 262144) return null;
+  }
+  try { return JSON.parse(text); }
+  catch { return null; }
+}
+
+hooksCommand.command("proof-header").description("Emit the local lease proof header for an HTTP MCP connection").action(async () => {
+  const header = await proofHeader().catch(() => ({}));
+  process.stdout.write(`${JSON.stringify(header)}\n`);
+});
+hooksCommand.command("redeem-claim").description("Store a lease claim returned by session_register")
+  .option("--harness <harness>", "claude-code or codex", harnessOption, "claude-code")
+  .option("--scope <scope>", "user or project", scopeOption, "user")
+  .action(async (options: { harness: Harness; scope: Scope }) => {
+    const output = await redeemHook(await hookInput(), { harness: options.harness, scope: options.scope }).catch(() => "");
+    if (output) process.stdout.write(`${output}\n`);
+  });
+hooksCommand.command("resume").description("Recover a Codex lease from local custody")
+  .option("--scope <scope>", "user or project", scopeOption, "user")
+  .action(async (options: { scope: Scope }) => {
+    await resumeCodex(await hookInput(), { scope: options.scope }).catch(() => {});
+  });
 for (const operation of ["install", "status", "uninstall"]) {
   const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code or codex", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
   if (operation === "install") command.option("--name <name>", "Dedicated launcher name; default derives each session name from its cwd").option("--dry-run", "Print planned changes and resulting file without writing");
