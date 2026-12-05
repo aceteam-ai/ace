@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createServer } from "node:http";
-import { custodyDirectory, custodyPath, proofHeader, readCustody, redeemHook, resolveMcpUrl, resumeCodex, writeCustody } from "../../src/commands/lease-custody.js";
+import { custodyDirectory, custodyPath, legacyCodexPath, proofHeader, readCustody, redeemHook, resolveMcpUrl, resumeCodex, writeCustody } from "../../src/commands/lease-custody.js";
 import { installHooks, uninstallHooks } from "../../src/commands/hooks.js";
 
 const homes: string[] = [];
@@ -83,6 +83,21 @@ describe("lease custody", () => {
       fetcher: async (_url, init) => { calls.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ result: { content: [{ text: JSON.stringify({ name: record.name }) }] } }), { status: 200 }); },
     });
     expect(calls).toMatchObject([{ params: { name: "session_register", arguments: { name: record.name, harness_session_id: "thread-1", renewal_secret: record.renewal_secret } } }]);
+  });
+
+  it("migrates private thread-keyed Codex custody only after a successful rebind", async () => {
+    const root = await home();
+    const stateHome = join(root, "state");
+    const oldPath = legacyCodexPath("thread-1", root, stateHome);
+    await mkdir(dirname(oldPath), { recursive: true, mode: 0o700 });
+    await writeFile(oldPath, JSON.stringify({ name: record.name, renewal_secret: record.renewal_secret }), { mode: 0o600 });
+    const options = { name: record.name, home: root, stateHome, key: "test-key", url: "https://example.test/mcp" };
+    await resumeCodex({ session_id: "thread-1" }, { ...options, fetcher: async () => new Response("refused", { status: 409 }) });
+    expect(await readFile(oldPath, "utf8")).toContain(record.renewal_secret);
+    expect(await readCustody(record.name, root)).toBeNull();
+    await resumeCodex({ session_id: "thread-1" }, { ...options, fetcher: async () => new Response(JSON.stringify({ result: { content: [{ text: JSON.stringify({ lease: { org_id: record.org_id, lease_id: record.lease_id } }) }] } }), { status: 200 }) });
+    expect(await readCustody(record.name, root)).toMatchObject({ name: record.name, org_id: record.org_id, lease_id: record.lease_id, renewal_secret: record.renewal_secret });
+    await expect(readFile(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("installs and removes only the owned Claude headersHelper", async () => {

@@ -25,6 +25,9 @@ Claude Code's `headersHelper` presents the file proof on the lane's own MCP
 connection after a restart, resume, or reconnect. Its Stop hook drains the
 inbox through that connection. Codex keeps the thread-id binding and uses a
 SessionStart command hook to rebind a new thread when custody already exists.
+For a prior thread-keyed Codex file, that hook reads the old private file once.
+After a successful rebind, it writes the name-keyed file and removes the old
+file. A failed rebind keeps the old file.
 Each lane still needs one explicit `session_register` on its own connection to
 receive its first claim. The launcher and server changes are separate rollout
 prerequisites.

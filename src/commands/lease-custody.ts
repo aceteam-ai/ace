@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 type RecordValue = Record<string, unknown>;
 export type Custody = {
@@ -80,7 +80,8 @@ function parseValue(value: unknown): RecordValue | null {
   }
   if (!object(value)) return null;
   if (value.isError === true || value.error !== undefined) return null;
-  if (typeof value.renewal_claim === "string" || typeof value.renewal_secret === "string") return value;
+  if (typeof value.renewal_claim === "string" || typeof value.renewal_secret === "string" ||
+    typeof value.name === "string" || object(value.lease)) return value;
   if (object(value.structuredContent)) return parseValue(value.structuredContent);
   if (object(value.result)) return parseValue(value.result);
   if (object(value.tool_response)) return parseValue(value.tool_response);
@@ -165,14 +166,41 @@ export async function redeemHook(input: unknown, options: { harness?: "claude-co
   }
 }
 
-export async function resumeCodex(input: unknown, options: { scope?: "user" | "project"; name?: string; url?: string | null; key?: string; home?: string; fetcher?: typeof fetch } = {}): Promise<void> {
+export function legacyCodexPath(threadId: string, home = homedir(), stateHome = process.env.XDG_STATE_HOME): string {
+  const root = stateHome || join(home, ".local", "state");
+  return join(root, "aceteam", "codex-renewal", `${createHash("sha256").update(threadId).digest("hex")}.json`);
+}
+
+async function readLegacyCodex(threadId: string, name: string, home?: string, stateHome?: string): Promise<{ path: string; secret: string } | null> {
+  const path = legacyCodexPath(threadId, home, stateHome);
+  try {
+    if (!(await privateFile(dirname(path), 0o700)) || !(await privateFile(path, 0o600))) return null;
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!object(value) || value.name !== name || typeof value.renewal_secret !== "string" ||
+      !value.renewal_secret || /[\x00-\x1f\x7f]/.test(value.renewal_secret)) return null;
+    return { path, secret: value.renewal_secret };
+  } catch { return null; }
+}
+
+export async function resumeCodex(input: unknown, options: { scope?: "user" | "project"; name?: string; url?: string | null; key?: string; home?: string; stateHome?: string; fetcher?: typeof fetch } = {}): Promise<void> {
   const name = options.name ?? process.env.ACETEAM_SESSION_NAME;
   if (!name || !object(input) || typeof input.session_id !== "string") return;
   const custody = await readCustody(name, options.home);
-  if (!custody) return;
+  const legacy = custody ? null : await readLegacyCodex(input.session_id, name, options.home, options.stateHome);
+  const secret = custody?.renewal_secret ?? legacy?.secret;
+  if (!secret) return;
   const key = options.key ?? process.env.ACETEAM_API_KEY;
   const url = options.url ?? await resolveMcpUrl("codex", options.home, process.cwd(), options.scope);
   if (!key || !url) return;
-  await callSessionRegister(url, key, { name, harness_session_id: input.session_id,
-    renewal_secret: custody.renewal_secret, presence_interval_s: 300 }, options.fetcher).catch(() => {});
+  try {
+    const result = await callSessionRegister(url, key, { name, harness_session_id: input.session_id,
+      renewal_secret: secret, presence_interval_s: 300 }, options.fetcher);
+    if (legacy) {
+      const lease = object(result.lease) ? result.lease : result;
+      await writeCustody({ name, org_id: typeof lease.org_id === "string" ? lease.org_id : "",
+        lease_id: typeof lease.lease_id === "string" ? lease.lease_id : "",
+        renewal_secret: secret, updated_at: new Date().toISOString() }, options.home);
+      await unlink(legacy.path);
+    }
+  } catch { /* A failed resume leaves existing custody intact. */ }
 }
