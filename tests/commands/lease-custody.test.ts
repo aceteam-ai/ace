@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer } from "node:http";
@@ -39,6 +39,37 @@ describe("lease custody", () => {
     expect(await readFile(custodyPath(record.name, root), "utf8")).not.toContain(record.renewal_secret);
   });
 
+  it("refuses symlinked and foreign-owned custody without emitting a proof", async () => {
+    const root = await home();
+    await writeCustody(record, root);
+    const file = custodyPath(record.name, root);
+    const copy = join(root, "copy.json");
+    await writeFile(copy, JSON.stringify(record), { mode: 0o600 });
+    await rm(file);
+    await symlink(copy, file);
+    expect(await proofHeader(record.name, root)).toEqual({});
+    await rm(file);
+    await writeCustody(record, root);
+    const uid = process.getuid?.();
+    if (uid !== undefined) {
+      const owner = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+      try { expect(await proofHeader(record.name, root)).toEqual({}); }
+      finally { owner.mockRestore(); }
+    }
+    await rm(file);
+    await rmdir(custodyDirectory(root));
+    await symlink(root, custodyDirectory(root), "dir");
+    expect(await proofHeader(record.name, root)).toEqual({});
+  });
+
+  it("rejects control characters before writing and when reading an existing proof", async () => {
+    const root = await home();
+    await expect(writeCustody({ ...record, renewal_secret: "bad\r\nheader" }, root)).rejects.toThrow("Invalid lease proof");
+    await writeCustody(record, root);
+    await writeFile(custodyPath(record.name, root), JSON.stringify({ ...record, renewal_secret: "bad\r\nheader" }), { mode: 0o600 });
+    expect(await proofHeader(record.name, root)).toEqual({});
+  });
+
   it("redeems a claim through a fake MCP server and never prints the secret", async () => {
     const root = await home();
     const received: unknown[] = [];
@@ -75,6 +106,43 @@ describe("lease custody", () => {
     expect(await redeemHook({ tool_response: {} }, { name: record.name, home: root })).toBe("");
   });
 
+  it("does not spend a claim when transport or custody is unsafe", async () => {
+    const root = await home();
+    const input = { tool_response: { renewal_claim: "single-use-code", name: record.name } };
+    let calls = 0;
+    const fetcher = async () => { calls += 1; throw new Error("Unexpected request"); };
+    expect(await redeemHook(input, { name: record.name, home: root, key: "", url: "https://example.test/mcp", fetcher })).toBe("");
+    expect(await redeemHook(input, { name: record.name, home: root, key: "test-key", url: "http://example.test/mcp", fetcher })).toBe("");
+    await mkdir(custodyDirectory(root), { recursive: true, mode: 0o700 });
+    await chmod(custodyDirectory(root), 0o755);
+    expect(await redeemHook(input, { name: record.name, home: root, key: "test-key", url: "https://example.test/mcp", fetcher })).toBe("");
+    expect(calls).toBe(0);
+  });
+
+  it("refuses redirects before sending a claim to another origin", async () => {
+    const root = await home();
+    let forwarded = 0;
+    const target = createServer((_request, response) => { forwarded += 1; response.end(); });
+    await new Promise<void>(resolve => target.listen(0, "127.0.0.1", resolve));
+    const targetAddress = target.address();
+    if (!targetAddress || typeof targetAddress === "string") throw new Error("Missing target address");
+    const redirect = createServer((_request, response) => {
+      response.writeHead(307, { location: `http://127.0.0.1:${targetAddress.port}/mcp` });
+      response.end();
+    });
+    await new Promise<void>(resolve => redirect.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = redirect.address();
+      if (!address || typeof address === "string") throw new Error("Missing redirect address");
+      const output = await redeemHook({ tool_response: { renewal_claim: "single-use-code", name: record.name } }, {
+        name: record.name, home: root, key: "test-key", url: `http://127.0.0.1:${address.port}/mcp`,
+      });
+      expect(output).toContain("reissue_proof=true");
+      expect(forwarded).toBe(0);
+      expect(await readCustody(record.name, root)).toBeNull();
+    } finally { redirect.close(); target.close(); }
+  });
+
   it("uses one transport-less Codex registration when custody exists", async () => {
     const root = await home();
     await writeCustody(record, root);
@@ -98,6 +166,22 @@ describe("lease custody", () => {
     await resumeCodex({ session_id: "thread-1" }, { ...options, fetcher: async () => new Response(JSON.stringify({ result: { content: [{ text: JSON.stringify({ lease: { org_id: record.org_id, lease_id: record.lease_id } }) }] } }), { status: 200 }) });
     expect(await readCustody(record.name, root)).toMatchObject({ name: record.name, org_id: record.org_id, lease_id: record.lease_id, renewal_secret: record.renewal_secret });
     await expect(readFile(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("does not read or delete a symlinked legacy Codex file", async () => {
+    const root = await home();
+    const stateHome = join(root, "state");
+    const oldPath = legacyCodexPath("thread-1", root, stateHome);
+    await mkdir(dirname(oldPath), { recursive: true, mode: 0o700 });
+    const copy = join(root, "old-copy.json");
+    await writeFile(copy, JSON.stringify({ name: record.name, renewal_secret: record.renewal_secret }), { mode: 0o600 });
+    await symlink(copy, oldPath);
+    let calls = 0;
+    await resumeCodex({ session_id: "thread-1" }, { name: record.name, home: root, stateHome,
+      key: "test-key", url: "https://example.test/mcp", fetcher: async () => { calls += 1; throw new Error("Unexpected request"); } });
+    expect(calls).toBe(0);
+    expect((await lstat(oldPath)).isSymbolicLink()).toBe(true);
+    expect(await readCustody(record.name, root)).toBeNull();
   });
 
   it("installs and removes only the owned Claude headersHelper", async () => {

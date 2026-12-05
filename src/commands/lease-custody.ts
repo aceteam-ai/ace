@@ -14,6 +14,16 @@ export type Custody = {
 
 const namePattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const advice = "Lease proof could not be saved. Call session_register with reissue_proof=true on this connection.";
+const validSecret = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+
+function safeMcpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.hash) return false;
+    return url.protocol === "https:" || (url.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+  } catch { return false; }
+}
 
 function object(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -41,13 +51,14 @@ export async function readCustody(name: string, home = homedir()): Promise<Custo
     if (!(await privateFile(directory, 0o700)) || !(await privateFile(path, 0o600))) return null;
     const value: unknown = JSON.parse(await readFile(path, "utf8"));
     if (!object(value) || value.name !== name || typeof value.org_id !== "string" ||
-      typeof value.lease_id !== "string" || typeof value.renewal_secret !== "string" ||
-      !value.renewal_secret || typeof value.updated_at !== "string") return null;
+      typeof value.lease_id !== "string" || !validSecret(value.renewal_secret) ||
+      typeof value.updated_at !== "string") return null;
     return value as Custody;
   } catch { return null; }
 }
 
 export async function writeCustody(value: Custody, home = homedir()): Promise<void> {
+  if (!validSecret(value.renewal_secret)) throw new Error("Invalid lease proof");
   const directory = custodyDirectory(home);
   const path = custodyPath(value.name, home);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -130,8 +141,10 @@ export async function resolveMcpUrl(harness: "claude-code" | "codex", home = hom
 }
 
 export async function callSessionRegister(url: string, key: string, args: RecordValue, fetcher: typeof fetch = fetch): Promise<RecordValue> {
+  if (!safeMcpUrl(url)) throw new Error("Unsafe lease transport URL");
   const response = await fetcher(url, {
     method: "POST",
+    redirect: "error",
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2025-06-18" },
     body: JSON.stringify({ jsonrpc: "2.0", id: randomUUID(), method: "tools/call", params: { name: "session_register", arguments: args } }),
     signal: AbortSignal.timeout(4000),
@@ -154,10 +167,14 @@ export async function redeemHook(input: unknown, options: { harness?: "claude-co
   try {
     const key = options.key ?? process.env.ACETEAM_API_KEY;
     const url = options.url ?? await resolveMcpUrl(options.harness ?? "claude-code", options.home, process.cwd(), options.scope);
-    if (!key || !url) throw new Error("Missing claim transport");
+    if (!key || !url || !safeMcpUrl(url)) return "";
+    const directory = custodyDirectory(options.home);
+    const safeDirectory = await mkdir(directory, { recursive: true, mode: 0o700 })
+      .then(() => privateFile(directory, 0o700)).catch(() => false);
+    if (!safeDirectory) return "";
     const result = await callSessionRegister(url, key, { name: claim.name, renewal_claim: claim.claim }, options.fetcher);
     if (result.name !== claim.name || typeof result.org_id !== "string" || typeof result.lease_id !== "string" ||
-      typeof result.renewal_secret !== "string" || !result.renewal_secret) throw new Error("Invalid redemption");
+      !validSecret(result.renewal_secret)) throw new Error("Invalid redemption");
     await writeCustody({ name: claim.name, org_id: result.org_id, lease_id: result.lease_id,
       renewal_secret: result.renewal_secret, updated_at: new Date().toISOString() }, options.home);
     return "";
@@ -176,8 +193,7 @@ async function readLegacyCodex(threadId: string, name: string, home?: string, st
   try {
     if (!(await privateFile(dirname(path), 0o700)) || !(await privateFile(path, 0o600))) return null;
     const value: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!object(value) || value.name !== name || typeof value.renewal_secret !== "string" ||
-      !value.renewal_secret || /[\x00-\x1f\x7f]/.test(value.renewal_secret)) return null;
+    if (!object(value) || value.name !== name || !validSecret(value.renewal_secret)) return null;
     return { path, secret: value.renewal_secret };
   } catch { return null; }
 }
@@ -191,7 +207,7 @@ export async function resumeCodex(input: unknown, options: { scope?: "user" | "p
   if (!secret) return;
   const key = options.key ?? process.env.ACETEAM_API_KEY;
   const url = options.url ?? await resolveMcpUrl("codex", options.home, process.cwd(), options.scope);
-  if (!key || !url) return;
+  if (!key || !url || !safeMcpUrl(url)) return;
   try {
     const result = await callSessionRegister(url, key, { name, harness_session_id: input.session_id,
       renewal_secret: secret, presence_interval_s: 300 }, options.fetcher);
