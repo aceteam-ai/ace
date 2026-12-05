@@ -105,7 +105,8 @@ describe("liveness hook installation", () => {
     expect((await installHooks("codex", "user", undefined, home, home)).some(line => line.endsWith("add PostToolUse session_heartbeat"))).toBe(true);
     const installed = JSON.parse(await readFile(path, "utf8"));
     expect(installed.hooks.PostToolUse).toContainEqual({ matcher: "Bash", hooks: [observer] });
-    expect(installed.hooks.PostToolUse.filter((group: { matcher?: string }) => !group.matcher)).toEqual(livenessHooks("codex").hooks.PostToolUse);
+    expect(installed.hooks.PostToolUse.filter((group: { matcher?: string }) => !group.matcher)).toEqual([livenessHooks("codex").hooks.PostToolUse[0]]);
+    expect(installed.hooks.PostToolUse.some((group: { matcher?: string }) => group.matcher === "mcp__aceteam__session_register")).toBe(true);
     expect(await installHooks("codex", "user", undefined, home, home)).toEqual([`${path}: no changes`]);
   });
 
