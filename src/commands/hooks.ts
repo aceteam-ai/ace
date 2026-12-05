@@ -27,14 +27,14 @@ function bindingLabel(event: string, group: Group, hook: JsonObject): string {
   return `${eventLabel}${matcherLabel}: ${toolLabel}`;
 }
 
-export function livenessHooks(harness: Harness, machine = hostname(), name?: string, executable = executableCommand()): HookConfig {
+export function livenessHooks(harness: Harness, machine = hostname(), name?: string, executable = executableCommand(), scope: Scope = "user"): HookConfig {
   const registration: JsonObject = {
     harness, machine, cwd: "${cwd}", permission_mode: "${permission_mode}", presence_interval_s: 300,
     ...(harness === "codex" ? { harness_session_id: "${session_id}" } : {}),
     ...(name ? { name } : {}),
   };
   const handler = (tool: string, input: JsonObject, timeout = 1.5): Handler => ({ type: "mcp_tool", server: "aceteam", tool, input: tool === "session_heartbeat" ? { ...input, format: "hook" } : input, timeout: harness === "codex" ? Math.ceil(timeout) : timeout });
-  const command = (action: "redeem-claim" | "resume", timeout = 5): CommandHook => ({ type: "command", command: `${executable} hooks ${action}${action === "redeem-claim" ? ` --harness ${harness}` : ""}`, timeout });
+  const command = (action: "redeem-claim" | "resume", timeout = 5): CommandHook => ({ type: "command", command: `${executable} hooks ${action}${action === "redeem-claim" ? ` --harness ${harness}` : ""} --scope ${scope}`, timeout });
   const group = (hook: Handler, matcher?: string): Group => ({ ...(matcher ? { matcher } : {}), hooks: [hook] });
   const commandGroup = (hook: CommandHook, matcher?: string): Group => ({ ...(matcher ? { matcher } : {}), hooks: [hook] });
   const hooks: Record<string, Group[]> = {
@@ -220,7 +220,7 @@ export async function installHooks(harness: Harness, scope: Scope, name?: string
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
   const executable = executableCommand();
-  const { config, changes } = mergeHooks(before.config, livenessHooks(harness, hostname(), name, executable));
+  const { config, changes } = mergeHooks(before.config, livenessHooks(harness, hostname(), name, executable, scope));
   const helperChanges = harness === "claude-code" ? await updateHeadersHelper(scope, home, cwd, `${executable} hooks proof-header`, false, dryRun) : [];
   if (!changes.length && !helperChanges.length && !dryRun) return [`${path}: no changes`];
   if (!dryRun && changes.length) await writeConfig(path, before, config);
@@ -311,13 +311,16 @@ hooksCommand.command("proof-header").description("Emit the local lease proof hea
 });
 hooksCommand.command("redeem-claim").description("Store a lease claim returned by session_register")
   .option("--harness <harness>", "claude-code or codex", harnessOption, "claude-code")
-  .action(async (options: { harness: Harness }) => {
-    const output = await redeemHook(await hookInput(), { harness: options.harness }).catch(() => "");
+  .option("--scope <scope>", "user or project", scopeOption, "user")
+  .action(async (options: { harness: Harness; scope: Scope }) => {
+    const output = await redeemHook(await hookInput(), { harness: options.harness, scope: options.scope }).catch(() => "");
     if (output) process.stdout.write(`${output}\n`);
   });
-hooksCommand.command("resume").description("Recover a Codex lease from local custody").action(async () => {
-  await resumeCodex(await hookInput()).catch(() => {});
-});
+hooksCommand.command("resume").description("Recover a Codex lease from local custody")
+  .option("--scope <scope>", "user or project", scopeOption, "user")
+  .action(async (options: { scope: Scope }) => {
+    await resumeCodex(await hookInput(), { scope: options.scope }).catch(() => {});
+  });
 for (const operation of ["install", "status", "uninstall"]) {
   const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code or codex", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
   if (operation === "install") command.option("--name <name>", "Dedicated launcher name; default derives each session name from its cwd").option("--dry-run", "Print planned changes and resulting file without writing");

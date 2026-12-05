@@ -114,11 +114,12 @@ export function mcpUrlFromConfig(text: string): string | null {
   catch { return null; }
 }
 
-export async function resolveMcpUrl(harness: "claude-code" | "codex", home = homedir(), cwd = process.cwd()): Promise<string | null> {
+export async function resolveMcpUrl(harness: "claude-code" | "codex", home = homedir(), cwd = process.cwd(), scope?: "user" | "project"): Promise<string | null> {
   if (process.env.ACETEAM_MCP_URL) return process.env.ACETEAM_MCP_URL;
-  const paths = harness === "claude-code"
+  const candidates = harness === "claude-code"
     ? [join(cwd, ".mcp.json"), join(home, ".claude.json")]
     : [join(cwd, ".codex", "config.toml"), join(home, ".codex", "config.toml")];
+  const paths = scope === "user" ? [candidates[1]] : scope === "project" ? [candidates[0]] : candidates;
   for (const path of paths) {
     const text = await readFile(path, "utf8").catch(() => "");
     const url = mcpUrlFromConfig(text);
@@ -146,12 +147,12 @@ export async function callSessionRegister(url: string, key: string, args: Record
   throw new Error("Invalid lease registration response");
 }
 
-export async function redeemHook(input: unknown, options: { harness?: "claude-code" | "codex"; name?: string; url?: string | null; key?: string; home?: string; fetcher?: typeof fetch } = {}): Promise<string> {
+export async function redeemHook(input: unknown, options: { harness?: "claude-code" | "codex"; scope?: "user" | "project"; name?: string; url?: string | null; key?: string; home?: string; fetcher?: typeof fetch } = {}): Promise<string> {
   const claim = claimFromHook(input, options.name ?? process.env.ACETEAM_SESSION_NAME);
   if (!claim) return "";
   try {
     const key = options.key ?? process.env.ACETEAM_API_KEY;
-    const url = options.url ?? await resolveMcpUrl(options.harness ?? "claude-code", options.home);
+    const url = options.url ?? await resolveMcpUrl(options.harness ?? "claude-code", options.home, process.cwd(), options.scope);
     if (!key || !url) throw new Error("Missing claim transport");
     const result = await callSessionRegister(url, key, { name: claim.name, renewal_claim: claim.claim }, options.fetcher);
     if (result.name !== claim.name || typeof result.org_id !== "string" || typeof result.lease_id !== "string" ||
@@ -164,13 +165,13 @@ export async function redeemHook(input: unknown, options: { harness?: "claude-co
   }
 }
 
-export async function resumeCodex(input: unknown, options: { name?: string; url?: string | null; key?: string; home?: string; fetcher?: typeof fetch } = {}): Promise<void> {
+export async function resumeCodex(input: unknown, options: { scope?: "user" | "project"; name?: string; url?: string | null; key?: string; home?: string; fetcher?: typeof fetch } = {}): Promise<void> {
   const name = options.name ?? process.env.ACETEAM_SESSION_NAME;
   if (!name || !object(input) || typeof input.session_id !== "string") return;
   const custody = await readCustody(name, options.home);
   if (!custody) return;
   const key = options.key ?? process.env.ACETEAM_API_KEY;
-  const url = options.url ?? await resolveMcpUrl("codex", options.home);
+  const url = options.url ?? await resolveMcpUrl("codex", options.home, process.cwd(), options.scope);
   if (!key || !url) return;
   await callSessionRegister(url, key, { name, harness_session_id: input.session_id,
     renewal_secret: custody.renewal_secret, presence_interval_s: 300 }, options.fetcher).catch(() => {});

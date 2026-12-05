@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { custodyDirectory, custodyPath, proofHeader, readCustody, redeemHook, resumeCodex, writeCustody } from "../../src/commands/lease-custody.js";
+import { custodyDirectory, custodyPath, proofHeader, readCustody, redeemHook, resolveMcpUrl, resumeCodex, writeCustody } from "../../src/commands/lease-custody.js";
 import { installHooks, uninstallHooks } from "../../src/commands/hooks.js";
 
 const homes: string[] = [];
@@ -100,5 +100,15 @@ describe("lease custody", () => {
     expect((await installHooks("claude-code", "user", undefined, root, root)).join("\n")).toContain("no changes");
     await uninstallHooks("claude-code", "user", root, root);
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual(original);
+  });
+
+  it("resolves the MCP URL from the installed scope", async () => {
+    const root = await home();
+    const project = join(root, "project");
+    await mkdir(project);
+    await writeFile(join(root, ".claude.json"), JSON.stringify({ mcpServers: { aceteam: { type: "http", url: "https://user.example.test/mcp" } } }));
+    await writeFile(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { aceteam: { type: "http", url: "https://project.example.test/mcp" } } }));
+    expect(await resolveMcpUrl("claude-code", root, project, "user")).toBe("https://user.example.test/mcp");
+    expect(await resolveMcpUrl("claude-code", root, project, "project")).toBe("https://project.example.test/mcp");
   });
 });
