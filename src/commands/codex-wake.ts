@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { spawn } from "node:child_process";
 import which from "which";
 
@@ -75,35 +75,49 @@ export async function wakeCodexSession(request: CodexWakeRequest, options: Codex
   if (!bin) throw new CodexWakeError("codex_unavailable");
 
   return await new Promise((resolve, reject) => {
-    // Argv array, no shell, no stdin and no terminal attached.
+    // Argv array, no shell, no stdin and no terminal attached. The child leads its
+    // own process group so a timeout can end a launcher and the native binary it
+    // spawned, not just the direct child.
     const child = spawn(bin, ["queue", "--thread", request.harnessSessionId, "--message", WAKE_MESSAGE], {
-      env, shell: false, stdio: ["ignore", "ignore", "pipe"],
+      env, shell: false, detached: true, stdio: ["ignore", "ignore", "pipe"],
     });
     let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, options.timeoutMs ?? 10_000);
+    let settled = false;
+    const finish = (error?: CodexWakeError) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve({ status: "queued" });
+    };
+    const timer = setTimeout(() => {
+      // Settle from the timer: never wait for the pipe to close behind a survivor.
+      try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      child.stderr.destroy();
+      finish(new CodexWakeError("timeout"));
+    }, options.timeoutMs ?? 10_000);
     // Codex output is classified, never echoed: it can contain the thread id and paths.
     child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 8192) stderr += chunk.toString("utf8"); });
-    child.on("error", () => { clearTimeout(timer); reject(new CodexWakeError("codex_unavailable")); });
-    child.on("close", code => {
-      clearTimeout(timer);
-      if (timedOut) reject(new CodexWakeError("timeout"));
-      else if (code === 0) resolve({ status: "queued" });
-      else reject(new CodexWakeError(classify(stderr)));
-    });
+    child.on("error", () => finish(new CodexWakeError("codex_unavailable")));
+    child.on("close", code => finish(code === 0 ? undefined : new CodexWakeError(classify(stderr))));
   });
+}
+
+/** Strict decimal count; anything else is a usage error, not a pending count of zero. */
+function parsePending(value: string): number {
+  if (!/^\d{1,9}$/.test(value)) throw new InvalidArgumentError("Pending must be a non-negative decimal integer.");
+  return Number(value);
 }
 
 export const wakeCommand = new Command("wake")
   .description("Queue a wake message for an idle Codex session using codex queue")
   .requiredOption("--harness-session-id <uuid>", "Registered Codex thread UUID")
   .requiredOption("--state <state>", "Session state from the control plane; only idle is woken")
-  .requiredOption("--pending <count>", "Pending message count from the control plane", value => Number(value))
+  .requiredOption("--pending <count>", "Pending message count from the control plane", parsePending)
   .action(async (options: { harnessSessionId: string; state: string; pending: number }, command: Command) => {
-    const json = Boolean(command.optsWithGlobals().json);
+    const { json, quiet } = command.optsWithGlobals() as { json?: boolean; quiet?: boolean };
     try {
       await wakeCodexSession({ harnessSessionId: options.harnessSessionId, state: options.state, pending: options.pending });
-      process.stdout.write(json ? `${JSON.stringify({ status: "queued" })}\n` : "Queued wake for the Codex session.\n");
+      if (!quiet) process.stdout.write(json ? `${JSON.stringify({ status: "queued" })}\n` : "Queued wake for the Codex session.\n");
     } catch (error) {
       if (!(error instanceof CodexWakeError)) throw error;
       process.stderr.write(json ? `${JSON.stringify({ error: { code: error.code, message: error.message } })}\n` : `Error: ${error.code}: ${error.message}\n`);

@@ -38,8 +38,15 @@ listing, because `codex queue` itself does not report whether a thread is idle.
 Anything other than `idle` with pending messages is refused without calling
 Codex. Failures return one typed code (`invalid_session_id`, `not_idle`,
 `nothing_pending`, `codex_unavailable`, `session_not_found`, `unreachable`,
-`timeout`, `queue_failed`) and exit 1, as JSON on stderr with `--json`. There is
-no terminal, tmux, or keystroke fallback, and no retry; callers own scheduling.
+`timeout`, `queue_failed`) and exit 1. With `--json`, success prints
+`{"status":"queued"}` on stdout and a refusal prints
+`{"error":{"code":"not_idle","message":"..."}}` on stderr, where `code` is one of
+the strings above. `--quiet` suppresses the success line. A usage error (missing
+option, a `--pending` that is not a decimal integer) exits 2 and, with `--json`,
+prints `{"error":{"code":2,"message":"..."}}` with a numeric code, like the rest
+of the CLI. Branch on the exit status first: 0 queued, 1 typed wake error, 2
+usage. The timeout kills the whole codex process group. There is no terminal,
+tmux, or keystroke fallback, and no retry; callers own scheduling.
 
 The installer preserves unrelated settings and hooks, prints changed
 bindings, and reports `no changes` on a repeat run. Hooks reuse the existing

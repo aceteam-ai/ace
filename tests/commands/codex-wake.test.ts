@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexWakeError, WAKE_MESSAGE, wakeCodexSession } from "../../src/commands/codex-wake.js";
-import { createProgram } from "../../src/index.js";
+import { createProgram, main } from "../../src/index.js";
 
 const id = "123e4567-e89b-42d3-a456-426614174000";
 const roots: string[] = [];
@@ -26,6 +26,7 @@ case "$FAKE_CODEX_MODE" in
   missing) echo "Error: failed to queue session message: thread/queue/add failed: no rollout found for thread id $3 (code -32603)" >&2; exit 1 ;;
   unreachable) echo "Error: failed to connect to /secret/path/app-server-control.sock" >&2; exit 1 ;;
   hang) exec sleep 30 ;;
+  grandchild) sleep 30 & echo $! > "${log}.child"; wait ;;
   *) exit 0 ;;
 esac
 `);
@@ -76,6 +77,17 @@ describe("native Codex wake", () => {
     await expect(wakeCodexSession(idle, { codexBin: fake.bin, env: { PATH: `${fake.dir}:/usr/bin:/bin`, FAKE_CODEX_MODE: "hang" }, timeoutMs: 200 })).rejects.toMatchObject({ code: "timeout" });
   });
 
+  it("ends the call at the timeout and kills a grandchild that holds stderr", async () => {
+    const fake = await fakeCodex();
+    const started = Date.now();
+    const error = await wakeCodexSession(idle, { codexBin: fake.bin, env: { PATH: `${fake.dir}:/usr/bin:/bin`, FAKE_CODEX_MODE: "grandchild" }, timeoutMs: 300 }).catch(e => e);
+    expect(error.code).toBe("timeout");
+    expect(Date.now() - started).toBeLessThan(3000);
+    const pid = Number((await readFile(`${fake.log}.child`, "utf8")).trim());
+    expect(pid).toBeGreaterThan(1);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2000 });
+  });
+
   it("accepts only a UUID thread id, never a session name or an option-shaped value", async () => {
     const fake = await fakeCodex();
     for (const harnessSessionId of ["my-lane", "--help", `${id}; rm -rf /`, `${id} --message x`, ""]) {
@@ -97,10 +109,21 @@ describe("native Codex wake", () => {
     await run("--state", "idle");
     expect(process.exitCode ?? 0).toBe(0);
     expect(stdout.mock.calls.join("")).toContain("Queued");
+    stdout.mockClear();
+    await run("--state", "idle", "--quiet");
+    expect(stdout).not.toHaveBeenCalled();
+    for (const bad of ["abc", "0x5", "1e3", "", "-1"]) {
+      process.exitCode = undefined;
+      const argv = ["node", "ace", "hooks", "wake", "--harness-session-id", id, "--state", "idle", "--pending", bad];
+      await main(argv);
+      expect(process.exitCode, bad).toBe(2);
+    }
+    expect(stderr.mock.calls.join("")).not.toContain("nothing_pending");
+    process.exitCode = undefined;
     await run("--state", "busy", "--json");
     expect(process.exitCode).toBe(1);
     expect(JSON.parse(String(stderr.mock.calls.at(-1)?.[0]))).toEqual({ error: { code: "not_idle", message: expect.any(String) } });
-    expect((await calls(fake.log)).match(/--end--/g)).toHaveLength(1);
+    expect((await calls(fake.log)).match(/--end--/g)).toHaveLength(2);
     vi.unstubAllEnvs();
   });
 
