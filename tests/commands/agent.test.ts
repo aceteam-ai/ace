@@ -15,6 +15,7 @@ vi.mock("../../src/utils/control-plane.js", async (importOriginal) => {
 });
 
 import { agentCommand, resolveAgent } from "../../src/commands/agent.js";
+import { CliError } from "../../src/utils/control-plane.js";
 
 afterEach(() => {
   fakeClient.callTool.mockClear();
@@ -104,12 +105,56 @@ it.each([
   "ACET debit denied",
   "Could not verify your organization's ACET balance, so this request was refused.",
   "Error chatting with agent: private exception text",
-])("exits 4 for a plain-text refusal", async (message) => {
+])("falls back to prose matching for servers that predate error kinds: %s", async (message) => {
   const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
   fakeClient.callTool.mockResolvedValueOnce({ content: [{ type: "text", text: message }] });
   await agentCommand.parseAsync(["ask", agentId, "Hello", "--json"], { from: "user" });
   expect(process.exitCode).toBe(4);
   expect(error).toHaveBeenCalledWith(expect.stringContaining('"code":4'));
+});
+
+it.each([
+  ["forbidden", "You are not a member of that organization, or it does not exist.",
+    "You are not a member of that organization, or it does not exist."],
+  ["not_found", "Agent not found in your active organization.", "Agent not found in your active organization."],
+  ["conflict", "Insufficient ACET balance to complete this request.", "Insufficient ACET balance to complete this request."],
+  ["transient", "Could not verify your organization's ACET balance.",
+    "Could not verify your organization's ACET balance. Retry shortly."],
+  ["internal", "Internal error. Reference ID: ref-123", "Internal error. Reference ID: ref-123"],
+])("maps the %s refusal kind to its message and exit 4", async (kind, serverText, expected) => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+  fakeClient.callTool.mockRejectedValueOnce(new CliError(4, serverText, kind));
+  await agentCommand.parseAsync(["ask", agentId, "Hello", "--json"], { from: "user" });
+  expect(process.exitCode).toBe(4);
+  expect(output).not.toHaveBeenCalled();
+  expect(error).toHaveBeenCalledWith(JSON.stringify({ error: { code: 4, kind, message: expected } }));
+});
+
+it("uses a default message when a kind error carries no text", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  fakeClient.callTool.mockRejectedValueOnce(new CliError(4, "", "not_found"));
+  await agentCommand.parseAsync(["ask", agentId, "Hello", "--json"], { from: "user" });
+  expect(process.exitCode).toBe(4);
+  expect(error).toHaveBeenCalledWith(JSON.stringify({
+    error: { code: 4, kind: "not_found", message: "Agent not found. Run ace agent list." },
+  }));
+});
+
+it("keeps an unknown error kind visible and exits 4", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  fakeClient.callTool.mockRejectedValueOnce(new CliError(4, "Bad org.", "org_mismatch"));
+  await agentCommand.parseAsync(["ask", agentId, "Hello", "--json"], { from: "user" });
+  expect(process.exitCode).toBe(4);
+  expect(error).toHaveBeenCalledWith(JSON.stringify({ error: { code: 4, kind: "org_mismatch", message: "Bad org." } }));
+});
+
+it("keeps a normal answer that only mentions a refusal phrase", async () => {
+  const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+  fakeClient.callTool.mockResolvedValueOnce({ content: [{ type: "text", text: "Here is how to handle Agent not found errors." }] });
+  await agentCommand.parseAsync(["ask", agentId, "Hello", "--json"], { from: "user" });
+  expect(process.exitCode || 0).toBe(0);
+  expect(output).toHaveBeenCalled();
 });
 
 it("does not call chat_with_agent when a name is ambiguous", async () => {

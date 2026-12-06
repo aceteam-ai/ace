@@ -51,25 +51,52 @@ function agentResponse(result: McpResult): unknown {
   return withoutTransportMetadata(carrierValue(result.structuredContent));
 }
 
+/**
+ * Fallback for servers that predate structured refusal kinds. They return a
+ * refusal as plain answer text instead of an MCP error, so the prose is the
+ * only signal. Current servers set isError with an error kind, which
+ * `refusalError` handles before any text is inspected.
+ */
+function legacyRefusal(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.startsWith("Error chatting with agent:")) return "The agent turn failed.";
+  return /^CrossOrgPermissionError\b/i.test(value) ||
+    value.startsWith("You are not a member of that organization") ||
+    value.startsWith("This connection has not been granted cross-org access") ||
+    value.startsWith("Agent not found") ||
+    value.startsWith("Insufficient ACET balance") ||
+    value.startsWith("ACET debit denied") ||
+    value.startsWith("Could not verify your organization's ACET balance")
+    ? value : undefined;
+}
+
+/** Maps a server refusal kind from chat_with_agent to the CLI message. Always exit 4. */
+function refusalError(error: CliError): CliError {
+  const detail = error.message.trim();
+  switch (error.kind) {
+    case "forbidden":
+      return new CliError(4, detail || "Access to this agent was denied.", error.kind);
+    case "not_found":
+      return new CliError(4, detail || "Agent not found. Run ace agent list.", error.kind);
+    case "conflict":
+      return new CliError(4, detail || "Insufficient ACET balance for this turn.", error.kind);
+    case "transient":
+      return new CliError(4, `${detail || "The control plane could not complete the turn."} Retry shortly.`, error.kind);
+    case "internal":
+      return new CliError(4, detail || "The agent turn failed on the server.", error.kind);
+    default:
+      return error;
+  }
+}
+
 function checkedAgentResponse(value: unknown): unknown {
   if (value === undefined) throw new CliError(4, "The control plane returned no agent response.");
   if (record(value) && typeof value.status === "string" &&
       ["blocked", "error", "denied"].includes(value.status.toLowerCase())) {
     throw new CliError(4, `Agent turn ${value.status.toLowerCase()}.`);
   }
-  if (typeof value === "string" && (
-    /^CrossOrgPermissionError\b/i.test(value) ||
-    value.startsWith("You are not a member of that organization") ||
-    value.startsWith("This connection has not been granted cross-org access") ||
-    value.startsWith("Agent not found") ||
-    value.startsWith("Insufficient ACET balance") ||
-    value.startsWith("ACET debit denied") ||
-    value.startsWith("Could not verify your organization's ACET balance") ||
-    value.startsWith("Error chatting with agent:")
-  )) {
-    throw new CliError(4, value.startsWith("Error chatting with agent:")
-      ? "The agent turn failed." : value);
-  }
+  const legacy = legacyRefusal(value);
+  if (legacy) throw new CliError(4, legacy);
   return value;
 }
 
@@ -145,11 +172,17 @@ askCommand.action(async (selector: string, message: string) => {
           agentEntries(primaryToolValue(await client.callTool("agent_peers", { kind: "agent" }))),
           selector,
         );
-    const response = checkedAgentResponse(agentResponse(await client.callTool("chat_with_agent", {
-      agent_id: agentId,
-      message,
-      expected_org_id: organizationId,
-    })));
+    let result: McpResult;
+    try {
+      result = await client.callTool("chat_with_agent", {
+        agent_id: agentId,
+        message,
+        expected_org_id: organizationId,
+      });
+    } catch (error) {
+      throw error instanceof CliError ? refusalError(error) : error;
+    }
+    const response = checkedAgentResponse(agentResponse(result));
     printValue({ agent_id: agentId, response }, flags, () =>
       typeof response === "string" ? response : JSON.stringify(response, null, 2),
     );
