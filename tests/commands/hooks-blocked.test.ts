@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { hooksPath, hooksStatus, installHooks, livenessHooks, mergeHooks } from "../../src/commands/hooks.js";
+import { hooksPath, hooksStatus, installHooks, livenessHooks, mergeHooks, uninstallHooks } from "../../src/commands/hooks.js";
 
 const temporaryRoots: string[] = [];
 async function temporaryHome() {
@@ -71,14 +71,17 @@ describe("question and permission blocked-state sequences", () => {
     expect(replay([sandboxPermission])).toBe("human:permission");
   });
 
-  it("an ordinary permission request declares human:permission and its notification keeps it", () => {
-    const request = { event: "PermissionRequest", match: "Bash" };
-    expect(replay([request])).toBe("human:permission");
-    expect(replay([request, sandboxPermission])).toBe("human:permission");
+  it("a permission request after a question leaves the question label", () => {
+    expect(replay([question, { event: "PermissionRequest", match: "Bash" }])).toBe("human:input");
+    expect(replay([question, { event: "PermissionRequest", match: "Bash" }, sandboxPermission])).toBe("human:input");
   });
 
-  it("a permission request is never raised for the question tool", () => {
-    expect(replay([question, { event: "PermissionRequest", match: "AskUserQuestion" }])).toBe("human:input");
+  it("a permission request that is auto-denied without a dialog does not set blocked", () => {
+    expect(replay([{ event: "PermissionRequest", match: "Bash" }])).toBe(null);
+  });
+
+  it("an ordinary permission dialog is labeled by its notification", () => {
+    expect(replay([{ event: "PermissionRequest", match: "Bash" }, sandboxPermission])).toBe("human:permission");
   });
 
   it("answering clears the block, including after a permission notification", () => {
@@ -103,9 +106,7 @@ describe("S2 blocked-state installer companion", () => {
     expect(config.hooks.Notification[0].hooks[0].input).toEqual(permissionNotificationInput);
     expect(config.hooks.Notification[1].hooks[0].input).toEqual({ state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input", format: "hook" });
     expect(config.hooks.Stop[0].hooks[0].input).toEqual({ drain: true, format: "hook", idle_on_empty: true });
-    expect(config.hooks.PermissionRequest[0].matcher).toBe("^(?!AskUserQuestion$).*");
-    expect(new RegExp(config.hooks.PermissionRequest[0].matcher! ).test("AskUserQuestion")).toBe(false);
-    expect(new RegExp(config.hooks.PermissionRequest[0].matcher! ).test("Bash")).toBe(true);
+    expect(config.hooks.PermissionRequest).toBeUndefined();
     expect(config.hooks.Elicitation).toBeUndefined();
     expect(config.hooks.ElicitationResult).toBeUndefined();
     expect(JSON.stringify(config).toLowerCase()).not.toMatch(/permissiondecision|updatedinput|hookspecificoutput|authorization|bearer|api_key|api-key|token/);
@@ -146,16 +147,55 @@ describe("S2 blocked-state installer companion", () => {
   it("upgrades an unconditional permission notification in place and keeps neighboring hooks", () => {
     const desired = livenessHooks("claude-code", "fixture-machine");
     const prior = livenessHooks("claude-code", "fixture-machine");
-    delete prior.hooks.PermissionRequest;
     const old = { type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" }, timeout: 1.5 };
     const custom = { type: "command", command: "notify-operator" };
     prior.hooks.Notification[0] = { matcher: "permission_prompt", hooks: [custom, old] };
     const merged = mergeHooks(prior, desired);
-    expect(merged.changes).toContain("update Notification (permission_prompt) session_heartbeat");
+    expect(merged.changes).toEqual(["update Notification (permission_prompt) session_heartbeat"]);
     expect(merged.config.hooks.Notification[0].hooks[0]).toEqual(custom);
     expect(merged.config.hooks.Notification[0].hooks[1].input).toEqual(permissionNotificationInput);
-    expect(merged.config.hooks.PermissionRequest[0].matcher).toBe("^(?!AskUserQuestion$).*");
     expect(mergeHooks(merged.config, desired).changes).toEqual([]);
+  });
+
+  it("removes only the PermissionRequest observer an earlier draft wrote", () => {
+    const desired = livenessHooks("claude-code", "fixture-machine");
+    const prior = livenessHooks("claude-code", "fixture-machine");
+    const matcher = "^(?!AskUserQuestion$).*";
+    const written = { type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" }, timeout: 1.5 };
+    const custom = { type: "command", command: "audit-permissions" };
+    const peer = { ...written, input: { ...written.input, ref: "separate-observer" } };
+    prior.hooks.PermissionRequest = [{ matcher, hooks: [custom, written, peer] }, { matcher: "Bash", hooks: [custom] }];
+    const merged = mergeHooks(prior, desired);
+    expect(merged.changes).toEqual([`remove PermissionRequest (${matcher}) session_heartbeat`]);
+    expect(merged.config.hooks.PermissionRequest).toEqual([{ matcher, hooks: [custom, peer] }, { matcher: "Bash", hooks: [custom] }]);
+    expect(mergeHooks(merged.config, desired).changes).toEqual([]);
+    const only = livenessHooks("claude-code", "fixture-machine");
+    only.hooks.PermissionRequest = [{ matcher, hooks: [written] }];
+    expect(mergeHooks(only, desired).config.hooks.PermissionRequest).toBeUndefined();
+  });
+
+  it("upgrade from the earlier draft installs the notification once and uninstall restores user hooks", async () => {
+    const home = await temporaryHome();
+    const path = hooksPath("claude-code", "user", home, home);
+    await mkdir(join(home, ".claude"));
+    const custom = { type: "command", command: "audit-permissions" };
+    const original = { theme: "dark", hooks: { PermissionRequest: [{ matcher: "Bash", hooks: [custom] }], Notification: [{ matcher: "permission_prompt", hooks: [custom] }] } };
+    await writeFile(path, JSON.stringify(original));
+    const draft = JSON.parse(await readFile(path, "utf8"));
+    draft.hooks.PermissionRequest.unshift({ matcher: "^(?!AskUserQuestion$).*", hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" }, timeout: 1.5 }] });
+    await writeFile(path, JSON.stringify(draft));
+    const changes = await installHooks("claude-code", "user", undefined, home, home);
+    expect(changes.join("\n")).toContain("remove PermissionRequest");
+    const installed = JSON.parse(await readFile(path, "utf8"));
+    expect(installed.hooks.PermissionRequest).toEqual(original.hooks.PermissionRequest);
+    expect(installed.hooks.Notification[0].hooks).toEqual([custom]);
+    expect(installed.hooks.Notification.filter((group: { matcher: string }) => group.matcher === "permission_prompt").flatMap((group: { hooks: { server?: string }[] }) => group.hooks).filter((hook: { server?: string }) => hook.server === "aceteam")).toHaveLength(1);
+    expect(installed.theme).toBe("dark");
+    const bytes = await readFile(path, "utf8");
+    expect(await installHooks("claude-code", "user", undefined, home, home)).toEqual([`${path}: no changes`]);
+    expect(await readFile(path, "utf8")).toBe(bytes);
+    await uninstallHooks("claude-code", "user", home, home);
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual(original);
   });
 
   it("preserves neighboring custom observers while upgrading and deduplicating its own", () => {

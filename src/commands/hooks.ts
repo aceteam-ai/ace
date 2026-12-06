@@ -14,9 +14,10 @@ type HookConfig = JsonObject & { hooks: Record<string, Group[]> };
 
 class HookConfigError extends Error {}
 
-const knownEvents = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd", "Notification"]);
-const nonQuestionPermissionMatcher = "^(?!AskUserQuestion$).*";
-const knownMatchers = new Set(["AskUserQuestion", nonQuestionPermissionMatcher, "permission_prompt", "elicitation_dialog", "idle_prompt"]);
+const knownEvents = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd", "Notification"]);
+// Written by an earlier draft of this observer; removed on upgrade.
+const obsoletePermissionRequestMatcher = "^(?!AskUserQuestion$).*";
+const knownMatchers = new Set(["AskUserQuestion", "permission_prompt", "elicitation_dialog", "idle_prompt"]);
 const knownTools = new Set(["session_heartbeat", "session_inbox", "session_unregister", "session_register"]);
 
 function bindingLabel(event: string, group: Group, hook: JsonObject): string {
@@ -43,12 +44,12 @@ export function livenessHooks(harness: Harness, machine = hostname(), name?: str
     hooks.SessionStart = [group(handler("session_heartbeat", registration, 3))];
   } else {
     hooks.PreToolUse = [group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:input", reason: "Waiting for an operator answer" }), "AskUserQuestion")];
-    // PermissionRequest has a tool matcher, so it labels ordinary permission
-    // dialogs without touching AskUserQuestion. Sandbox network prompts fire only
-    // Notification(permission_prompt), which also arrives while a question is open
-    // and carries no tool identity. That hook asks the server to keep an open
-    // human:input block (preserve_blocked_on) and declare permission otherwise.
-    hooks.PermissionRequest = [group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission" }), nonQuestionPermissionMatcher)];
+    // Only the permission_prompt notification labels permission waits. It fires
+    // for a real dialog, ordinary or sandbox network, and carries no tool identity,
+    // so it asks the server to keep an open human:input block
+    // (preserve_blocked_on) and declare human:permission otherwise.
+    // PermissionRequest is deliberately not hooked: it would replace an open
+    // question and also fires when a call is auto-denied with no dialog.
     hooks.Notification = [
       group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:permission", preserve_blocked_on: ["human:input"], reason: "Waiting for operator permission" }), "permission_prompt"),
       group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input" }), "elicitation_dialog"),
@@ -79,6 +80,20 @@ function parseConfig(text: string): HookConfig {
 export function mergeHooks(existing: HookConfig, desired: HookConfig): { config: HookConfig; changes: string[] } {
   const config = structuredClone(existing);
   const changes: string[] = [];
+  // Remove only the PermissionRequest observer this installer once wrote. Other
+  // PermissionRequest hooks, including custom ones on the same matcher, stay.
+  if (config.hooks.PermissionRequest && !desired.hooks.PermissionRequest) {
+    config.hooks.PermissionRequest = config.hooks.PermissionRequest.flatMap(group => {
+      if (group.matcher !== obsoletePermissionRequestMatcher) return [group];
+      const hooks = group.hooks.filter(hook => {
+        const obsolete = hook.type === "mcp_tool" && hook.server === "aceteam" && hook.tool === "session_heartbeat" && isDeepStrictEqual(hook.input, { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" });
+        if (obsolete) changes.push(`remove PermissionRequest (${obsoletePermissionRequestMatcher}) session_heartbeat`);
+        return !obsolete;
+      });
+      return hooks.length ? [{ ...group, hooks }] : [];
+    });
+    if (!config.hooks.PermissionRequest.length) delete config.hooks.PermissionRequest;
+  }
   if (!desired.hooks.SessionStart && config.hooks.SessionStart) {
     config.hooks.SessionStart = config.hooks.SessionStart.flatMap(group => {
       const hooks = group.hooks.filter(hook => {

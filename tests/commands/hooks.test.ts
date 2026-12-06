@@ -168,12 +168,9 @@ describe("liveness hook installation", () => {
     expect(output).not.toContain("PRIVATE_VALUE");
   });
 
-  it("installs a passive permission observer and binds Claude session identity", () => {
+  it("installs a passive permission notification observer and binds Claude session identity", () => {
     const config = livenessHooks("claude-code");
-    expect(config.hooks.PermissionRequest).toEqual([{
-      matcher: "^(?!AskUserQuestion$).*",
-      hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" }, timeout: 1.5 }],
-    }]);
+    expect(config.hooks.PermissionRequest).toBeUndefined();
     expect(config.hooks.UserPromptSubmit[0].hooks[0].input.harness_session_id).toBe("${session_id}");
     expect(config.hooks.SessionEnd).toBeUndefined();
     expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
@@ -265,8 +262,8 @@ describe("built CLI diagnostic boundary", () => {
       }]);
       expect(status.stdout).toContain("PreToolUse (AskUserQuestion): session_heartbeat");
       expect(config.hooks.Notification.map((group: { matcher: string }) => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
-      expect(config.hooks.PermissionRequest[0].matcher).toBe("^(?!AskUserQuestion$).*");
-      expect(status.stdout).toContain("PermissionRequest (^(?!AskUserQuestion$).*): session_heartbeat");
+      expect(config.hooks.PermissionRequest).toBeUndefined();
+      expect(status.stdout).toContain("Notification (permission_prompt): session_heartbeat");
     } else {
       expect(config.hooks.PreToolUse).toBeUndefined();
       expect(config.hooks.PermissionRequest).toBeUndefined();
