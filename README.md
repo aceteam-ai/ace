@@ -34,8 +34,13 @@ MCP connection and contain no credentials. User input records busy; Stop
 drains pending messages before declaring idle. Both harnesses refresh busy
 presence after supported tool completions, including local tools. MCP hooks
 reuse the connection without triggering other hooks. Claude Code additionally
-observes permission and input notifications.
-These notifications need the companion blocked-state backend slice.
+observes permission and input notifications. The permission notification
+covers ordinary and sandbox network prompts. It asks the server to keep an open
+`human:input` block (`preserve_blocked_on`), so a notification during a question
+cannot replace it. `PermissionRequest` is not hooked: it would replace an open
+question and also fires when a call is auto-denied with no dialog.
+These notifications need the companion blocked-state backend slice
+(aceteam-ai/aceteam#15597 for the preserve hint).
 
 Claude Code also declares `human:input` before `AskUserQuestion`. Its existing
 successful-tool completion heartbeat clears that declaration after an answer,
@@ -43,7 +48,10 @@ including successful MCP tools that requested elicitation. Stop's idle signal
 also clears it. These observers never supply an answer or change a permission
 decision. The blocked-state backend is aceteam-ai/aceteam#10479, part of
 aceteam-ai/aceteam#10470. Actual question and elicitation event sequences still
-require operator-driven live verification. Codex remains declaration-only.
+require operator-driven live verification. Esc cancellation, and a denial or
+Esc on a permission dialog, have no confirmed cleanup hook; the stale block remains
+until the next prompt. A failed approved tool also keeps it until the next
+successful tool or Stop. Codex remains declaration-only.
 
 Codex requires operator trust review before changed hooks can run. Its
 current MCP runtime does not support SessionEnd, so the installer omits
