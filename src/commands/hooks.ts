@@ -4,8 +4,9 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { AntigravityHookError, antigravityHooksPath, antigravityStatus, installAntigravityHooks, runAntigravityHookCli, uninstallAntigravityHooks } from "./hooks-antigravity.js";
 
-type Harness = "claude-code" | "codex";
+type Harness = "claude-code" | "codex" | "antigravity";
 type Scope = "user" | "project";
 type JsonObject = Record<string, unknown>;
 type Handler = JsonObject & { type: string; server: string; tool: string; input: JsonObject; timeout: number };
@@ -25,7 +26,7 @@ function bindingLabel(event: string, group: Group, hook: JsonObject): string {
   return `${eventLabel}${matcherLabel}: ${toolLabel}`;
 }
 
-export function livenessHooks(harness: Harness, machine = hostname(), name?: string): HookConfig {
+export function livenessHooks(harness: Exclude<Harness, "antigravity">, machine = hostname(), name?: string): HookConfig {
   const registration: JsonObject = {
     harness, machine, cwd: "${cwd}", permission_mode: "${permission_mode}", presence_interval_s: 300,
     harness_session_id: "${session_id}",
@@ -121,6 +122,7 @@ export function mergeHooks(existing: HookConfig, desired: HookConfig): { config:
 }
 
 export function hooksPath(harness: Harness, scope: Scope, home = homedir(), cwd = process.cwd()): string {
+  if (harness === "antigravity") return antigravityHooksPath(scope, home, cwd);
   return join(scope === "user" ? home : cwd, harness === "claude-code" ? ".claude" : ".codex", harness === "claude-code" ? "settings.json" : "hooks.json");
 }
 
@@ -147,6 +149,7 @@ async function writeConfig(path: string, before: { text: string; mode: number },
 }
 
 export async function installHooks(harness: Harness, scope: Scope, name?: string, home?: string, cwd?: string, dryRun = false): Promise<string[]> {
+  if (harness === "antigravity") return installAntigravityHooks(scope, name, home, cwd, dryRun);
   if (name && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) throw new HookConfigError("Name must be lowercase, start with a letter or digit, and contain at most 64 letters, digits, periods, underscores, or hyphens.");
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
@@ -161,6 +164,7 @@ export async function installHooks(harness: Harness, scope: Scope, name?: string
 }
 
 export async function uninstallHooks(harness: Harness, scope: Scope, home?: string, cwd?: string): Promise<string[]> {
+  if (harness === "antigravity") return uninstallAntigravityHooks(scope, home, cwd);
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
   const config = structuredClone(before.config);
@@ -183,6 +187,7 @@ export async function uninstallHooks(harness: Harness, scope: Scope, home?: stri
 }
 
 export async function hooksStatus(harness: Harness, scope: Scope, home = homedir(), cwd = process.cwd()): Promise<string[]> {
+  if (harness === "antigravity") return antigravityStatus(scope, home, cwd);
   const path = hooksPath(harness, scope, home, cwd);
   const { config } = await readConfig(path);
   const events = Object.entries(config.hooks).flatMap(([event, groups]) => groups.flatMap(group => group.hooks.filter(hook => hook.type === "mcp_tool" && hook.server === "aceteam").map(hook => bindingLabel(event, group, hook))));
@@ -210,7 +215,7 @@ export async function hooksStatus(harness: Harness, scope: Scope, home = homedir
 }
 
 function harnessOption(value: string): Harness {
-  if (value !== "claude-code" && value !== "codex") throw new Error("Harness must be claude-code or codex.");
+  if (value !== "claude-code" && value !== "codex" && value !== "antigravity") throw new Error("Harness must be claude-code, codex, or antigravity.");
   return value;
 }
 function scopeOption(value: string): Scope {
@@ -219,13 +224,20 @@ function scopeOption(value: string): Scope {
 }
 export const hooksCommand = new Command("hooks").description("Install and inspect AceTeam harness liveness hooks");
 for (const operation of ["install", "status", "uninstall"]) {
-  const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code or codex", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
+  const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code, codex, or antigravity", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
   if (operation === "install") command.option("--name <name>", "Dedicated launcher name; default derives each session name from its cwd").option("--dry-run", "Print planned changes and resulting file without writing");
   command.action(async (options: { harness: Harness; scope: Scope; name?: string; dryRun?: boolean }) => {
     try {
       const lines = operation === "install" ? await installHooks(options.harness, options.scope, options.name, undefined, undefined, options.dryRun) : operation === "uninstall" ? await uninstallHooks(options.harness, options.scope) : await hooksStatus(options.harness, options.scope);
       process.stdout.write(`${lines.join("\n")}\n`);
       if (operation === "install" && options.harness === "codex" && !options.dryRun) process.stdout.write("Review and trust the installed hooks in Codex. SessionEnd MCP hooks are omitted.\n");
-    } catch (error) { command.error(error instanceof HookConfigError ? error.message : "Unable to read or update hook configuration.", { exitCode: 1, code: "ace.hooksConfigError" }); }
+    } catch (error) { command.error(error instanceof HookConfigError || error instanceof AntigravityHookError ? error.message : "Unable to read or update hook configuration.", { exitCode: 1, code: "ace.hooksConfigError" }); }
   });
 }
+
+hooksCommand.command("run", { hidden: true })
+  .description("Handle one Antigravity hook event; reads the hook payload on stdin")
+  .requiredOption("--harness <harness>", "antigravity", value => { if (value !== "antigravity") throw new Error("Only antigravity is supported."); return value; })
+  .requiredOption("--event <event>", "Antigravity hook event name")
+  .option("--name <name>", "Dedicated launcher name")
+  .action(async (options: { event: string; name?: string }) => { await runAntigravityHookCli(options.event, options.name); });
