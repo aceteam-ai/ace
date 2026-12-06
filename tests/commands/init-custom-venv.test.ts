@@ -25,6 +25,7 @@ vi.mock("../../src/utils/provider-detect.js", () => ({
   detectProvider: vi.fn(async () => ({ provider: null })), providerLabel: vi.fn(() => ""),
 }));
 vi.mock("../../src/utils/proxy.js", () => ({
+  applyProxyUpstreamFlag: vi.fn((env: NodeJS.ProcessEnv) => env),
   detectContainerRuntime: vi.fn(() => null), inspectProxyForInit: vi.fn(), startProxy: vi.fn(),
 }));
 
