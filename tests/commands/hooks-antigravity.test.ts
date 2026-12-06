@@ -1,11 +1,17 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { hooksPath, installHooks, uninstallHooks, hooksStatus } from "../../src/commands/hooks.js";
-import { antigravityEvents, antigravityHooks, mergeAntigravityHooks, runAntigravityHook, RUN_PREFIX } from "../../src/commands/hooks-antigravity.js";
+import { antigravityEvents, antigravityHooks, cleanReason, deadlineFetch, mergeAntigravityHooks, orgAwareCall, removeAntigravityHooks, runAntigravityHook, withinBudget, RUN_PREFIX } from "../../src/commands/hooks-antigravity.js";
+
+const configState = vi.hoisted(() => ({ broken: false }));
+vi.mock("../../src/utils/config.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../src/utils/config.js")>();
+  return { ...actual, loadConfig: () => { if (configState.broken) throw new Error("bad yaml"); return actual.loadConfig(); } };
+});
 
 const roots: string[] = [];
 async function root() { const path = await mkdtemp(join(tmpdir(), "ace-agy-hooks-test-")); roots.push(path); return path; }
@@ -159,9 +165,70 @@ describe("antigravity hook installation", () => {
     const home = await root();
     const path = hooksPath("antigravity", "user", home, home);
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
-    await writeFile(path, `﻿${JSON.stringify(userHooks)}`);
+    await writeFile(path, `\uFEFF${JSON.stringify(userHooks)}`);
     await installHooks("antigravity", "user", undefined, home, home);
     expect(JSON.parse(await readFile(path, "utf8"))["my-linter"]).toEqual(userHooks["my-linter"]);
+  });
+
+  it("does not treat a command that only shares our prefix as ours", async () => {
+    const custom = { type: "command", command: `${RUN_PREFIX}-custom --event Stop`, timeout: 9 };
+    const existing = { mine: { Stop: [custom] } };
+    expect(removeAntigravityHooks(existing)).toEqual({ config: existing, changes: [] });
+    const { config } = mergeAntigravityHooks({ aceteam: { Stop: [custom] } });
+    expect(JSON.stringify((config.aceteam as Record<string, unknown>).Stop)).toContain(`${RUN_PREFIX}-custom`);
+    expect(((config.aceteam as Record<string, unknown>).Stop as unknown[])).toHaveLength(2);
+  });
+
+  it("upgrades a handler that sits outside agy's matcher group or under the wrong matcher", async () => {
+    const flat = { type: "command", command: `${RUN_PREFIX} --event PreToolUse >/dev/null`, timeout: 5 };
+    const ungrouped = mergeAntigravityHooks({ aceteam: { PreToolUse: [flat] } });
+    expect(ungrouped.changes).toContain("update PreToolUse");
+    expect((ungrouped.config.aceteam as Record<string, unknown>).PreToolUse).toEqual(antigravityHooks().PreToolUse);
+    const narrow = mergeAntigravityHooks({ aceteam: { PostToolUse: [{ matcher: "run_command", hooks: antigravityHooks().PostToolUse.flatMap(group => (group as { hooks: unknown[] }).hooks) }] } });
+    expect(narrow.changes).toContain("update PostToolUse");
+    expect(mergeAntigravityHooks(ungrouped.config).changes).toEqual([]);
+  });
+
+  it("refuses to overwrite an aceteam entry or event list of the wrong type", async () => {
+    expect(() => mergeAntigravityHooks({ aceteam: "mine" })).toThrow(/not an object/);
+    expect(() => mergeAntigravityHooks({ aceteam: [] })).toThrow(/not an object/);
+    expect(() => mergeAntigravityHooks({ aceteam: { Stop: { type: "command" } } })).toThrow(/aceteam\.Stop/);
+    const home = await root();
+    const path = hooksPath("antigravity", "user", home, home);
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await writeFile(path, '{"aceteam":"mine"}');
+    await expect(installHooks("antigravity", "user", undefined, home, home)).rejects.toThrow(/not changed/);
+    expect(await readFile(path, "utf8")).toBe('{"aceteam":"mine"}');
+  });
+
+  it("keeps a user's entry that is left with only an enabled flag", async () => {
+    const ours = { type: "command", command: `${RUN_PREFIX} --event Stop`, timeout: 15 };
+    const { config } = removeAntigravityHooks({ copy: { enabled: true, Stop: [ours] }, aceteam: { enabled: true, Stop: [ours] } });
+    expect(config).toEqual({ copy: { enabled: true } });
+  });
+
+  it("prints no control characters from an untrusted hooks file in status or uninstall", async () => {
+    const home = await root();
+    const path = hooksPath("antigravity", "project", home, home);
+    await mkdir(join(home, ".agents"), { recursive: true });
+    const evil = { type: "command", command: `${RUN_PREFIX} --event X\u001b[31m${"a".repeat(500)}`, timeout: 5 };
+    await writeFile(path, JSON.stringify({ "bad\u001b[2Jname": { "Ev\u001b]0;t\u0007il": [evil] } }));
+    const status = (await hooksStatus("antigravity", "project", home, home)).slice(1).join("\n");
+    // eslint-disable-next-line no-control-regex
+    expect(status).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/);
+    expect(status.length).toBeLessThan(600);
+    const removed = (await uninstallHooks("antigravity", "project", home, home)).join("\n");
+    // eslint-disable-next-line no-control-regex
+    expect(removed).not.toMatch(/\u001b|\u0007/);
+  });
+
+  it("still reports status when the ace configuration cannot be read", async () => {
+    const home = await root();
+    configState.broken = true;
+    try {
+      const lines = (await hooksStatus("antigravity", "user", home, home)).join("\n");
+      expect(lines).toContain("ace login: unknown");
+    } finally { configState.broken = false; }
   });
 
   it("reports the install in status", async () => {
@@ -233,6 +300,50 @@ describe("antigravity event mapping through the runner", () => {
     expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, deps))).toEqual({ decision: "continue", reason: "<message>next task</message>" });
   });
 
+  it("reads the claimed message from structuredContent and from an acting-org wrapper", async () => {
+    const block = { decision: "block", reason: "queued work" };
+    const expected = { decision: "continue", reason: "queued work" };
+    const structured = { call: async () => ({ content: [], structuredContent: block }) };
+    expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, structured))).toEqual(expected);
+    const wrapped = { call: async () => ({ content: [], structuredContent: { acting_org_id: "org-1", result: JSON.stringify(block) } }) };
+    expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, wrapped))).toEqual(expected);
+    const wrappedObject = { call: async () => ({ content: [], structuredContent: { acting_org_id: "org-1", result: block } }) };
+    expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, wrappedObject))).toEqual(expected);
+    const wrappedText = { call: async () => ({ content: [{ type: "text", text: JSON.stringify({ acting_org_id: "org-1", result: block }) }] }) };
+    expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, wrappedText))).toEqual(expected);
+    const split = { call: async () => ({ content: [{ type: "text", text: '{"decision":"block",' }, { type: "text", text: '"reason":"queued work"}' }] }) };
+    expect(JSON.parse(await runAntigravityHook("Stop", payloads.Stop, split))).toEqual(expected);
+  });
+
+  it("bounds the continue reason and strips control and bidi characters", async () => {
+    const { deps } = recorder(() => ({ decision: "block", reason: `a\u001b[31mb\u202Ec\u0000d\nline2\ttab${"x".repeat(20000)}` }));
+    const reply = JSON.parse(await runAntigravityHook("Stop", payloads.Stop, deps));
+    expect(reply.decision).toBe("continue");
+    expect(reply.reason.startsWith("a[31mbcd\nline2\ttab")).toBe(true);
+    expect(reply.reason).not.toMatch(/[\u001b\u202e\u0000]/);
+    expect(reply.reason.length).toBeLessThan(8100);
+    expect(reply.reason.endsWith("[truncated]")).toBe(true);
+    expect(cleanReason("short")).toBe("short");
+    const { deps: blank } = recorder(() => ({ decision: "block", reason: "\u202e\u200b" }));
+    expect(await runAntigravityHook("Stop", payloads.Stop, blank)).toBe("{}");
+  });
+
+  it("does not continue again while a continuation is active, and only idles", async () => {
+    const { calls, deps } = recorder(() => ({ decision: "block", reason: "more" }));
+    expect(await runAntigravityHook("Stop", { ...payloads.Stop, continuationActive: true }, deps)).toBe("{}");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ tool: "session_heartbeat", args: { state: "idle" } });
+    const busy = recorder();
+    await runAntigravityHook("Stop", { ...payloads.Stop, continuationActive: true, fullyIdle: false }, busy.deps);
+    expect(busy.calls).toHaveLength(0);
+  });
+
+  it("leaves queued messages alone when the turn ended in an error", async () => {
+    const { calls, deps } = recorder(() => ({ decision: "block", reason: "x" }));
+    expect(await runAntigravityHook("Stop", { ...payloads.Stop, terminationReason: "ERROR", error: "boom" }, deps)).toBe("{}");
+    expect(calls.map(call => call.tool)).toEqual(["session_heartbeat"]);
+  });
+
   it("respects a user cancel by idling without draining", async () => {
     const { calls, deps } = recorder(() => ({ decision: "block", reason: "x" }));
     expect(await runAntigravityHook("Stop", { ...payloads.Stop, terminationReason: "USER_CANCELED" }, deps)).toBe("{}");
@@ -256,6 +367,55 @@ describe("antigravity event mapping through the runner", () => {
     await runAntigravityHook("PostToolUse", { conversationId: "c" }, { call: async (tool, args) => { calls.push({ tool, args }); return {}; } });
     expect(calls[0].args).not.toHaveProperty("cwd");
     expect(calls[0].args).not.toHaveProperty("expected_org_id");
+  });
+});
+
+describe("hook call plumbing", () => {
+  const ok = { content: [{ type: "text", text: "{}" }] };
+
+  it("restores the selected organization once when a call fails on a fresh connection", async () => {
+    const calls: string[] = [];
+    let org = "home";
+    const client = {
+      callTool: async (tool: string) => { calls.push(tool); if (org !== "work") throw new Error("organization mismatch"); return ok; },
+      ensureSelectedOrg: async () => { calls.push("ensureSelectedOrg"); org = "work"; return {}; },
+    };
+    expect(await orgAwareCall(client, "work")("session_heartbeat", {})).toBe(ok);
+    expect(calls).toEqual(["session_heartbeat", "ensureSelectedOrg", "session_heartbeat"]);
+  });
+
+  it("makes no extra request on success, without a selected org, or after one restore", async () => {
+    const calls: string[] = [];
+    const good = { callTool: async () => { calls.push("call"); return ok; }, ensureSelectedOrg: async () => { calls.push("ensure"); } };
+    await orgAwareCall(good, "work")("t", {});
+    expect(calls).toEqual(["call"]);
+    const bad = { callTool: async () => { calls.push("call"); throw new Error("down"); }, ensureSelectedOrg: async () => { calls.push("ensure"); } };
+    calls.length = 0;
+    await expect(orgAwareCall(bad, undefined)("t", {})).rejects.toThrow("down");
+    expect(calls).toEqual(["call"]);
+    calls.length = 0;
+    const call = orgAwareCall(bad, "work");
+    await expect(call("t", {})).rejects.toThrow("down");
+    await expect(call("t", {})).rejects.toThrow("down");
+    expect(calls).toEqual(["call", "ensure", "call", "call"]);
+  });
+
+  it("resolves once with the neutral reply when the work hangs, and never twice when it races the deadline", async () => {
+    expect(await withinBudget("{}", 40, () => new Promise<string>(() => {}))).toBe("{}");
+    expect(await withinBudget("{}", 40, async () => { throw new Error("x"); })).toBe("{}");
+    expect(await withinBudget("{}", 200, async () => '{"a":1}')).toBe('{"a":1}');
+    const late = await withinBudget("{}", 30, () => new Promise<string>(done => setTimeout(() => done('{"late":true}'), 30)));
+    expect(["{}", '{"late":true}']).toContain(late);
+  });
+
+  it("starts no request once the deadline has passed and aborts a hung one at the deadline", async () => {
+    const base = vi.fn(async (_input: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
+    await expect(deadlineFetch(Date.now() - 1, base as unknown as typeof fetch)("http://x")).rejects.toThrow(/deadline/);
+    expect(base).not.toHaveBeenCalled();
+    const started = Date.now();
+    await expect(deadlineFetch(Date.now() + 60, base as unknown as typeof fetch)("http://x")).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(base).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -288,7 +448,8 @@ describe("built CLI runner against a local control plane", () => {
     port = (server.address() as { port: number }).port;
   }, 70000);
   afterEach(() => { seen.length = 0; inbox = {}; });
-  const closeServer = () => new Promise<void>(done => server.close(() => done()));
+  const closeServer = () => new Promise<void>(done => { if (!server.listening) return done(); server.close(() => done()); });
+  afterAll(closeServer);
 
   async function home(login: boolean) {
     const dir = await root();

@@ -117,11 +117,11 @@ the control plane with the stored login (the hook file holds no credentials):
 | `SessionStart` | registers the session (harness `antigravity`, machine, cwd, conversation id) |
 | `PreInvocation` | busy, on the first model call of a turn only |
 | `PreToolUse`, `PostToolUse` | busy; `PreToolUse` discards stdout |
-| `Stop` | drains the session inbox and returns the next queued item as `continue`; marks idle when the inbox is empty and no background task runs; on `USER_CANCELED` only marks idle |
+| `Stop` | drains the session inbox and returns the next queued item as `continue`; marks idle when the inbox is empty and no background task runs; on `USER_CANCELED`, `ERROR`, or while `continuationActive` it only marks idle, so a continuation is requested once per turn and a failed turn claims nothing |
 
 Subagent activity is reported on the root conversation, and subagent turn
 boundaries are ignored. Each hook call abandons its network request about
-1.5 seconds before agy's timeout and always exits 0. Because agy has no
+1.5 seconds before agy's timeout and always exits 0. The `continue` reason is capped at 8000 characters with control and bidirectional characters removed. A multi-organization OAuth login restores its selected organization on the first failed call. The generated `PreToolUse` command uses `>/dev/null`, so the hooks target POSIX shells. Because agy has no
 permission or notification event, sessions are never reported as blocked on
 `human:permission`. Idle presence after a turn is the only wake signal: like
 Codex, agy receives queued messages at its next turn end.

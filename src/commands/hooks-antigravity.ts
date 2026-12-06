@@ -3,7 +3,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { ControlPlaneClient, type McpResult } from "../utils/control-plane.js";
+import { ControlPlaneClient, unwrapToolResult, type McpResult } from "../utils/control-plane.js";
 import { loadConfig } from "../utils/config.js";
 
 /**
@@ -54,7 +54,16 @@ export function antigravityHooks(name?: string): Record<AntigravityEvent, unknow
 }
 
 function isOurs(value: unknown): boolean {
-  return object(value) && value.type !== "prompt" && typeof value.command === "string" && value.command.startsWith(RUN_PREFIX);
+  if (!object(value) || value.type === "prompt" || typeof value.command !== "string") return false;
+  const command = value.command;
+  // A shared prefix is not enough: `... --harness antigravity-custom` belongs to someone else.
+  return command === RUN_PREFIX || (command.startsWith(RUN_PREFIX) && /\s/.test(command.charAt(RUN_PREFIX.length)));
+}
+
+/** Text from an untrusted hook file, made safe to print: no control or bidi characters, bounded. */
+function safe(text: string, max = 120): string {
+  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "?");
+  return clean.length > max ? `${clean.slice(0, max)}...` : clean;
 }
 
 function parseConfig(text: string): JsonObject {
@@ -69,6 +78,18 @@ function parseConfig(text: string): JsonObject {
 function handlersOf(entries: unknown): unknown[] {
   if (!Array.isArray(entries)) return [];
   return entries.flatMap(item => (object(item) && Array.isArray(item.hooks) ? item.hooks : [item]));
+}
+
+/** Our handlers with the container they sit in, so a moved or re-matched handler counts as a change. */
+function oursShape(entries: unknown): unknown[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.flatMap((item): unknown[] => {
+    if (object(item) && Array.isArray(item.hooks)) {
+      const ours = item.hooks.filter(isOurs);
+      return ours.length ? [{ matcher: item.matcher, hooks: ours }] : [];
+    }
+    return isOurs(item) ? [{ flat: item }] : [];
+  });
 }
 
 function dropOurs(entries: unknown[], removed: string[], event: string): unknown[] {
@@ -89,7 +110,11 @@ function dropOurs(entries: unknown[], removed: string[], event: string): unknown
 export function mergeAntigravityHooks(existing: JsonObject, name?: string): { config: JsonObject; changes: string[] } {
   const config = structuredClone(existing);
   const changes: string[] = [];
+  if (config[HOOK_NAME] !== undefined && !object(config[HOOK_NAME])) throw new AntigravityHookError(`The "${HOOK_NAME}" hook entry is not an object; the file was not changed.`);
   const current = object(config[HOOK_NAME]) ? { ...config[HOOK_NAME] } : {};
+  for (const event of antigravityEvents) {
+    if (current[event] !== undefined && !Array.isArray(current[event])) throw new AntigravityHookError(`"${HOOK_NAME}.${event}" is not a list; the file was not changed.`);
+  }
   const desired = antigravityHooks(name);
   const before = structuredClone(current);
   for (const event of antigravityEvents) {
@@ -103,13 +128,12 @@ export function mergeAntigravityHooks(existing: JsonObject, name?: string): { co
     if (kept.length) current[event] = kept; else delete current[event];
   }
   for (const event of antigravityEvents) {
-    const wasInstalled = handlersOf(before[event]).filter(isOurs);
-    const nowInstalled = handlersOf(current[event]).filter(isOurs);
+    const wasInstalled = oursShape(before[event]);
     if (!wasInstalled.length) changes.push(`add ${event}`);
-    else if (!isDeepStrictEqual(wasInstalled, nowInstalled) || wasInstalled.length !== 1) changes.push(`update ${event}`);
+    else if (!isDeepStrictEqual(wasInstalled, oursShape(current[event]))) changes.push(`update ${event}`);
   }
   for (const event of Object.keys(before)) {
-    if (!antigravityEvents.includes(event as AntigravityEvent) && handlersOf(before[event]).some(isOurs)) changes.push(`remove ${event}`);
+    if (!antigravityEvents.includes(event as AntigravityEvent) && handlersOf(before[event]).some(isOurs)) changes.push(`remove ${safe(event)}`);
   }
   config[HOOK_NAME] = current;
   return { config, changes };
@@ -127,9 +151,9 @@ export function removeAntigravityHooks(existing: JsonObject): { config: JsonObje
       if (kept.length) entry[event] = kept; else delete entry[event];
     }
     if (!removed.length) continue;
-    changes.push(...removed.map(event => `remove ${event}`));
-    // Delete the entry only when nothing but our own bookkeeping is left.
-    if (Object.keys(entry).every(key => key === "enabled")) delete config[hookName];
+    changes.push(...removed.map(event => `remove ${safe(event)}`));
+    // Delete the entry only when it is ours and nothing but its enabled flag is left.
+    if (hookName === HOOK_NAME && Object.keys(entry).every(key => key === "enabled")) delete config[hookName];
   }
   return { config, changes };
 }
@@ -137,7 +161,7 @@ export function removeAntigravityHooks(existing: JsonObject): { config: JsonObje
 async function readConfig(path: string): Promise<{ config: JsonObject; text: string; mode: number }> {
   try {
     const text = await readFile(path, "utf8");
-    return { config: parseConfig(text.replace(/^﻿/, "")), text, mode: (await stat(path)).mode & 0o777 };
+    return { config: parseConfig(text.replace(/^\uFEFF/, "")), text, mode: (await stat(path)).mode & 0o777 };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { config: {}, text: "", mode: 0o600 };
     throw error;
@@ -186,12 +210,14 @@ export async function antigravityStatus(scope: AntigravityScope, home = homedir(
     if (!object(entry)) continue;
     for (const [event, entries] of Object.entries(entry)) {
       for (const hook of handlersOf(entries)) {
-        if (isOurs(hook)) lines.push(`${event}${entry.enabled === false ? " (disabled)" : ""}${hookName === HOOK_NAME ? "" : ` [${hookName}]`}: ${String((hook as JsonObject).command).slice(RUN_PREFIX.length).trim()}`);
+        if (isOurs(hook)) lines.push(`${safe(event)}${entry.enabled === false ? " (disabled)" : ""}${hookName === HOOK_NAME ? "" : ` [${safe(hookName)}]`}: ${safe(String((hook as JsonObject).command).slice(RUN_PREFIX.length).trim())}`);
       }
     }
   }
-  const session = loadConfig().control_plane;
-  lines.push(`ace login: ${session?.access_token ? "found" : "not found; run ace login"}`);
+  let login: string;
+  try { login = loadConfig().control_plane?.access_token ? "found" : "not found; run ace login"; }
+  catch { login = "unknown; the ace configuration could not be read"; }
+  lines.push(`ace login: ${login}`);
   lines.push("agy has no permission or notification hook event: blocked human:permission is not reported.");
   return lines;
 }
@@ -211,6 +237,27 @@ function str(value: unknown): string | undefined {
 
 function resultText(result: McpResult): string {
   return (result.content ?? []).filter(block => block.type === "text" && block.text).map(block => block.text).join("\n");
+}
+
+function parsed(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+
+/** The JSON body of a tool result, from structuredContent, an acting-org wrapper, or text blocks. */
+function resultBody(result: McpResult): unknown {
+  let body = parsed(unwrapToolResult(result));
+  // Several text blocks come back as the raw block list; join them as one document.
+  if (Array.isArray(body)) body = parsed(resultText(result));
+  if (object(body) && "acting_org_id" in body && "result" in body) body = parsed(body.result);
+  return body;
+}
+
+/** The reason handed to the agent as its next instruction: bounded, with control and bidi characters removed. */
+const MAX_REASON = 8000;
+export function cleanReason(text: string): string {
+  const clean = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "");
+  return clean.length > MAX_REASON ? `${clean.slice(0, MAX_REASON)}\n[truncated]` : clean;
 }
 
 /**
@@ -249,7 +296,12 @@ export async function runAntigravityHook(event: string, payload: unknown, deps: 
         break;
       case "Stop": {
         if (subagent) break;
-        if (payload.terminationReason === "USER_CANCELED") { await heartbeat({ state: "idle" }); break; }
+        // A canceled or failed turn only goes idle: nothing is claimed that agy might drop. A Stop that
+        // follows our own continue also only goes idle, so a continuation is asked for once per turn.
+        if (payload.terminationReason === "USER_CANCELED" || payload.terminationReason === "ERROR" || payload.continuationActive === true) {
+          if (payload.fullyIdle !== false) await heartbeat({ state: "idle" });
+          break;
+        }
         const drained = await deps.call("session_inbox", {
           drain: true, format: "hook", harness_session_id: sessionId,
           idle_on_empty: payload.fullyIdle !== false,
@@ -257,8 +309,9 @@ export async function runAntigravityHook(event: string, payload: unknown, deps: 
         });
         // The server answers {"decision":"block","reason":...} when it claimed messages; agy
         // continues only on "continue".
-        const body: unknown = JSON.parse(resultText(drained) || "{}");
-        if (object(body) && body.decision === "block" && str(body.reason)) return JSON.stringify({ decision: "continue", reason: body.reason });
+        const body = resultBody(drained);
+        const reason = object(body) && body.decision === "block" ? str(body.reason) : undefined;
+        if (reason && cleanReason(reason).trim()) return JSON.stringify({ decision: "continue", reason: cleanReason(reason) });
         break;
       }
       default:
@@ -280,22 +333,56 @@ async function readStdin(limit = 1_048_576): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * Wraps a tool call so a multi-organization OAuth session works from a fresh connection: each hook
+ * process starts in the home organization, so when a call fails the selected organization is
+ * restored once and the call retried. The common path costs no extra request.
+ */
+export function orgAwareCall(
+  client: { callTool: (tool: string, args: JsonObject) => Promise<McpResult>; ensureSelectedOrg: () => Promise<unknown> },
+  activeOrgId?: string,
+): (tool: string, args: JsonObject) => Promise<McpResult> {
+  let restored = false;
+  return async (tool, args) => {
+    try { return await client.callTool(tool, args); }
+    catch (error) {
+      if (!activeOrgId || restored) throw error;
+      restored = true;
+      await client.ensureSelectedOrg();
+      return client.callTool(tool, args);
+    }
+  };
+}
+
+/** A fetch that gives up at `deadline`; once it has passed no request is started. */
+export function deadlineFetch(deadline: number, base: typeof fetch = fetch): typeof fetch {
+  return (input, init) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return Promise.reject(new Error("hook deadline passed"));
+    return base(input, { ...init, signal: AbortSignal.timeout(remaining) });
+  };
+}
+
+/** Resolves exactly once: the work's reply, or `neutral` if it fails or outlasts `budgetMs`. */
+export function withinBudget(neutral: string, budgetMs: number, work: (deadline: number) => Promise<string>): Promise<string> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(neutral), budgetMs);
+    work(Date.now() + budgetMs - 200).catch(() => neutral).then(output => { clearTimeout(timer); resolve(output); });
+  });
+}
+
 /** Entry point for `ace hooks run`: reads the agy payload on stdin, writes the reply, exits 0. */
 export async function runAntigravityHookCli(event: string, name?: string): Promise<void> {
   const known = antigravityEvents.includes(event as AntigravityEvent);
   const budget = ((known ? timeouts[event as AntigravityEvent] : 5) * 1000) - DEADLINE_MARGIN_MS;
-  const timer = setTimeout(() => { process.stdout.write(event === "PreToolUse" ? "" : "{}\n", () => process.exit(0)); }, budget);
-  let output = event === "PreToolUse" ? "" : "{}";
-  try {
+  const neutral = event === "PreToolUse" ? "" : "{}";
+  const output = await withinBudget(neutral, budget, async deadline => {
     const session = loadConfig().control_plane;
-    if (known && session?.access_token) {
-      const deadline = Date.now() + budget - 200;
-      const client = new ControlPlaneClient(session, (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(Math.max(250, deadline - Date.now())) }));
-      let payload: unknown;
-      try { payload = JSON.parse(await readStdin()); } catch { payload = undefined; }
-      output = await runAntigravityHook(event, payload, { call: (tool, args) => client.callTool(tool, args), name, orgId: session.active_org_id });
-    }
-  } catch { /* fail open */ }
-  clearTimeout(timer);
+    if (!known || !session?.access_token) return neutral;
+    const client = new ControlPlaneClient(session, deadlineFetch(deadline));
+    let payload: unknown;
+    try { payload = JSON.parse(await readStdin()); } catch { payload = undefined; }
+    return runAntigravityHook(event, payload, { call: orgAwareCall(client, session.active_org_id), name, orgId: session.active_org_id });
+  });
   process.stdout.write(output ? `${output}\n` : "", () => process.exit(0));
 }
