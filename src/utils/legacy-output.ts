@@ -39,6 +39,8 @@ function textChunk(chunk: string | Uint8Array): string {
 
 export function beginLegacyOutput(command: Command): void {
   if (["login", "logout", "whoami", "org", "mcp", "agent", "completion", "__complete"].includes(topLevelName(command))) return;
+  // The wake command writes its own typed JSON result and error codes.
+  if (commandPath(command) === "hooks wake") return;
   const flags = outputFlags(command);
   if ((!flags.json && !flags.quiet) || active) return;
   if (["init", "fabric login", "workflow create"].includes(commandPath(command))) {

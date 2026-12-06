@@ -28,6 +28,26 @@ changes and resulting hooks file without writing it. Run
 `ace hooks uninstall --harness codex` to remove only AceTeam MCP hooks;
 `--scope project` works for install, status, and uninstall.
 
+### Waking an idle Codex session
+
+`ace hooks wake --harness-session-id <uuid> --state idle --pending <n>` queues
+one constant wake message with `codex queue`, so an idle Codex session pulls its
+inbox on its own Stop hook. The thread must be given as a UUID; session names are
+rejected. `--state` and `--pending` come from the control plane's session
+listing, because `codex queue` itself does not report whether a thread is idle.
+Anything other than `idle` with pending messages is refused without calling
+Codex. Failures return one typed code (`invalid_session_id`, `not_idle`,
+`nothing_pending`, `codex_unavailable`, `session_not_found`, `unreachable`,
+`timeout`, `queue_failed`) and exit 1. With `--json`, success prints
+`{"status":"queued"}` on stdout and a refusal prints
+`{"error":{"code":"not_idle","message":"..."}}` on stderr, where `code` is one of
+the strings above. `--quiet` suppresses the success line. A usage error (missing
+option, a `--pending` that is not a decimal integer) exits 2 and, with `--json`,
+prints `{"error":{"code":2,"message":"..."}}` with a numeric code, like the rest
+of the CLI. Branch on the exit status first: 0 queued, 1 typed wake error, 2
+usage. The timeout kills the whole codex process group. There is no terminal,
+tmux, or keystroke fallback, and no retry; callers own scheduling.
+
 The installer preserves unrelated settings and hooks, prints changed
 bindings, and reports `no changes` on a repeat run. Hooks reuse the existing
 MCP connection and contain no credentials. User input records busy; Stop
