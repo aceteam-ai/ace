@@ -18,6 +18,78 @@ const questionInput = {
   state: "blocked", blocked_on: "human:input", reason: "Waiting for an operator answer", format: "hook",
 };
 
+const permissionNotificationInput = {
+  state: "blocked", blocked_on: "human:permission", preserve_blocked_on: ["human:input"], reason: "Waiting for operator permission", format: "hook",
+};
+
+type Block = string | null;
+type HookInput = Record<string, unknown>;
+
+// Minimal model of the session_heartbeat blocked-state contract: busy and idle
+// clear the block, a blocked declaration sets it, and a human:permission
+// declaration that lists human:input in preserve_blocked_on leaves an open
+// human:input block in place.
+function heartbeat(block: Block, input: HookInput): Block {
+  if (input.state === "busy" || input.state === "idle") return null;
+  if (input.state !== "blocked" || typeof input.blocked_on !== "string") return block;
+  const preserve = input.preserve_blocked_on;
+  if (input.blocked_on === "human:permission" && Array.isArray(preserve) && preserve.length === 1 && preserve[0] === "human:input" && block === "human:input") return block;
+  return input.blocked_on;
+}
+
+// Replays harness events against the installed configuration and the model.
+function replay(events: { event: string; match: string }[]): Block {
+  const config = livenessHooks("claude-code", "fixture-machine");
+  let block: Block = null;
+  for (const { event, match } of events) {
+    for (const group of config.hooks[event] ?? []) {
+      if (group.matcher && !new RegExp(`^(?:${group.matcher})$`).test(match)) continue;
+      for (const hook of group.hooks) {
+        if (hook.tool === "session_heartbeat") block = heartbeat(block, hook.input as HookInput);
+        // Stop drains the inbox and declares idle when it is empty.
+        else if (hook.tool === "session_inbox" && (hook.input as HookInput).idle_on_empty) block = null;
+      }
+    }
+  }
+  return block;
+}
+
+describe("question and permission blocked-state sequences", () => {
+  const question = { event: "PreToolUse", match: "AskUserQuestion" };
+  const sandboxPermission = { event: "Notification", match: "permission_prompt" };
+
+  it("a question declares human:input", () => {
+    expect(replay([question])).toBe("human:input");
+  });
+
+  it("a permission notification during an open question does not clear or replace it", () => {
+    expect(replay([question, sandboxPermission])).toBe("human:input");
+    expect(replay([question, sandboxPermission, sandboxPermission])).toBe("human:input");
+  });
+
+  it("a notification-only sandbox network prompt declares human:permission", () => {
+    expect(replay([sandboxPermission])).toBe("human:permission");
+  });
+
+  it("an ordinary permission request declares human:permission and its notification keeps it", () => {
+    const request = { event: "PermissionRequest", match: "Bash" };
+    expect(replay([request])).toBe("human:permission");
+    expect(replay([request, sandboxPermission])).toBe("human:permission");
+  });
+
+  it("a permission request is never raised for the question tool", () => {
+    expect(replay([question, { event: "PermissionRequest", match: "AskUserQuestion" }])).toBe("human:input");
+  });
+
+  it("answering clears the block, including after a permission notification", () => {
+    const answered = { event: "PostToolUse", match: "AskUserQuestion" };
+    expect(replay([question, answered])).toBe(null);
+    expect(replay([question, sandboxPermission, answered])).toBe(null);
+    expect(replay([sandboxPermission, { event: "PostToolUse", match: "WebFetch" }])).toBe(null);
+    expect(replay([question, sandboxPermission, { event: "Stop", match: "" }])).toBe(null);
+  });
+});
+
 describe("S2 blocked-state installer companion", () => {
   it("observes AskUserQuestion only and preserves S1 completion and notification mappings", () => {
     const config = livenessHooks("claude-code", "fixture-machine");
@@ -27,8 +99,9 @@ describe("S2 blocked-state installer companion", () => {
     expect(config.hooks.PostToolUse).toEqual([{
       hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: 1.5 }],
     }]);
-    expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["elicitation_dialog", "idle_prompt"]);
-    expect(config.hooks.Notification[0].hooks[0].input).toEqual({ state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input", format: "hook" });
+    expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
+    expect(config.hooks.Notification[0].hooks[0].input).toEqual(permissionNotificationInput);
+    expect(config.hooks.Notification[1].hooks[0].input).toEqual({ state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input", format: "hook" });
     expect(config.hooks.Stop[0].hooks[0].input).toEqual({ drain: true, format: "hook", idle_on_empty: true });
     expect(config.hooks.PermissionRequest[0].matcher).toBe("^(?!AskUserQuestion$).*");
     expect(new RegExp(config.hooks.PermissionRequest[0].matcher! ).test("AskUserQuestion")).toBe(false);
@@ -70,18 +143,19 @@ describe("S2 blocked-state installer companion", () => {
     expect(await readdir(join(home, ".claude"))).toEqual(["settings.json"]);
   });
 
-  it("replaces the delayed permission observer without removing neighboring hooks", () => {
+  it("upgrades an unconditional permission notification in place and keeps neighboring hooks", () => {
+    const desired = livenessHooks("claude-code", "fixture-machine");
     const prior = livenessHooks("claude-code", "fixture-machine");
     delete prior.hooks.PermissionRequest;
     const old = { type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" }, timeout: 1.5 };
     const custom = { type: "command", command: "notify-operator" };
-    const peer = { ...old, input: { ...old.input, ref: "separate-observer" } };
-    prior.hooks.Notification.unshift({ matcher: "permission_prompt", hooks: [custom, old, peer] });
-    const merged = mergeHooks(prior, livenessHooks("claude-code", "fixture-machine"));
-    expect(merged.changes).toContain("remove Notification (permission_prompt) session_heartbeat");
-    expect(merged.config.hooks.Notification[0]).toEqual({ matcher: "permission_prompt", hooks: [custom, peer] });
+    prior.hooks.Notification[0] = { matcher: "permission_prompt", hooks: [custom, old] };
+    const merged = mergeHooks(prior, desired);
+    expect(merged.changes).toContain("update Notification (permission_prompt) session_heartbeat");
+    expect(merged.config.hooks.Notification[0].hooks[0]).toEqual(custom);
+    expect(merged.config.hooks.Notification[0].hooks[1].input).toEqual(permissionNotificationInput);
     expect(merged.config.hooks.PermissionRequest[0].matcher).toBe("^(?!AskUserQuestion$).*");
-    expect(mergeHooks(merged.config, livenessHooks("claude-code", "fixture-machine")).changes).toEqual([]);
+    expect(mergeHooks(merged.config, desired).changes).toEqual([]);
   });
 
   it("preserves neighboring custom observers while upgrading and deduplicating its own", () => {
@@ -111,6 +185,7 @@ describe("S2 blocked-state installer companion", () => {
     const lines = await hooksStatus("claude-code", "user", home, home);
     expect(lines).toContain("PreToolUse (AskUserQuestion): session_heartbeat");
     expect(lines).toContain("PostToolUse: session_heartbeat");
+    expect(lines).toContain("Notification (permission_prompt): session_heartbeat");
     expect(lines).toContain("Notification (elicitation_dialog): session_heartbeat");
     expect(lines).toContain("aceteam MCP server: configured");
     expect(lines.join("\n")).not.toContain("PRIVATE_STATUS_VALUE");

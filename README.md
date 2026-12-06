@@ -34,9 +34,12 @@ MCP connection and contain no credentials. User input records busy; Stop
 drains pending messages before declaring idle. Both harnesses refresh busy
 presence after supported tool completions, including local tools. MCP hooks
 reuse the connection without triggering other hooks. Claude Code additionally
-observes permission requests and input notifications. Its delayed permission
-notification is not used for state because it can arrive during an open question.
-These notifications need the companion blocked-state backend slice.
+observes permission requests and input notifications. The permission
+notification covers prompts that fire no permission request, such as sandbox
+network access. It asks the server to keep an open `human:input` block
+(`preserve_blocked_on`), so a notification during a question cannot replace it.
+These notifications need the companion blocked-state backend slice
+(aceteam-ai/aceteam#15597 for the preserve hint).
 
 Claude Code also declares `human:input` before `AskUserQuestion`. Its existing
 successful-tool completion heartbeat clears that declaration after an answer,
