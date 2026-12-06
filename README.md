@@ -140,6 +140,9 @@ with an error so a script does not mistake the control-plane session for ready.
 Use an agent ID from `ace agent list` if names collide. The control plane
 returns the response or its approval status when the turn finishes; the current
 agent MCP tool does not stream tokens or keep a conversation history.
+A refused turn exits 4. With `--json` the error includes the server's stable
+`kind` (`forbidden`, `not_found`, `conflict`, `transient` or `internal`), for
+example `{"error":{"code":4,"kind":"forbidden","message":"..."}}`.
 
 `--json` emits machine-readable output on every command, and `--quiet`
 suppresses successful output. For `ace mcp`, `--json` alone selects JSON

@@ -43,7 +43,13 @@ export async function runCli(
         : new CliError(4, "Command failed. Retry or check the control-plane connection.");
     process.exitCode = failure.exitCode;
     if (flags.json) {
-      console.error(JSON.stringify({ error: { code: failure.exitCode, message: failure.message } }));
+      console.error(JSON.stringify({
+        error: {
+          code: failure.exitCode,
+          ...(failure.kind ? { kind: failure.kind } : {}),
+          message: failure.message,
+        },
+      }));
     } else {
       console.error("Error: " + failure.message);
     }
