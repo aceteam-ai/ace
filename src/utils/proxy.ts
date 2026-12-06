@@ -103,6 +103,42 @@ function normalizeUpstreamUrl(value: string, port: number): string {
   return `${url.origin}${path}`;
 }
 
+/**
+ * Fold the `--proxy-upstream` flag into an environment copy. The flag wins over
+ * every upstream variable, so the result names exactly one upstream and the
+ * normal validation in resolveProxyUpstream applies to it.
+ */
+export function applyProxyUpstreamFlag(
+  env: NodeJS.ProcessEnv,
+  url: string | undefined,
+  provider: string | undefined
+): NodeJS.ProcessEnv {
+  if (url === undefined) {
+    if (provider !== undefined) {
+      throw new Error("--proxy-upstream-provider requires --proxy-upstream");
+    }
+    return env;
+  }
+  const chosen = (provider ?? "openai").toLowerCase();
+  if (chosen !== "openai" && chosen !== "anthropic") {
+    throw new Error("--proxy-upstream-provider must be openai or anthropic");
+  }
+  if (!url.trim()) {
+    throw new Error("Proxy upstream must be an HTTP or HTTPS base URL");
+  }
+  const next = { ...env };
+  for (const key of [
+    "UPSTREAM_OPENAI_BASE_URL",
+    "UPSTREAM_ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+  ]) {
+    delete next[key];
+  }
+  next[`UPSTREAM_${chosen.toUpperCase()}_BASE_URL`] = url.trim();
+  return next;
+}
+
 /** Resolve one upstream from the host environment. The image has one target. */
 export function resolveProxyUpstream(
   env: NodeJS.ProcessEnv = process.env,

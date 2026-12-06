@@ -355,6 +355,18 @@ export UPSTREAM_OPENAI_BASE_URL=http://node.internal:8000/v1
 ace init
 ```
 
+The same upstream can be given as a flag, which takes precedence over every
+upstream environment variable. Use `--proxy-upstream-provider anthropic` for an
+Anthropic-style endpoint (the default is `openai`):
+
+```bash
+ace init --proxy-upstream http://node.internal:8000/v1
+```
+
+The flag value is validated like the environment variable: HTTP or HTTPS only,
+no credentials, query or fragment, and no loopback address. An invalid value
+stops `ace init` with an error before any setup step runs.
+
 Then point the coding agent at the local proxy:
 
 ```bash
