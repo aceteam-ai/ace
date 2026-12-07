@@ -449,6 +449,8 @@ describe("built CLI runner against a local control plane", () => {
   beforeAll(async () => {
     const built = spawnSync("pnpm", ["exec", "tsup", "--no-config", "src/index.ts", "--format", "esm", "--target", "node18", "--out-dir", outDir, "--clean"], { encoding: "utf8", timeout: 60000 });
     expect(built.status, built.stderr).toBe(0);
+    // Node looks for a package scope only outside node_modules, so without this marker Node 18 loads the ESM output as CommonJS.
+    await writeFile(join(outDir, "package.json"), '{"type":"module"}\n');
     server = createServer((request, response) => {
       let body = "";
       request.on("data", chunk => { body += chunk; });
