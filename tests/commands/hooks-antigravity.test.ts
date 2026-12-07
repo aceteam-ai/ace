@@ -324,6 +324,7 @@ describe("antigravity event mapping through the runner", () => {
     expect(reply.reason.length).toBeLessThan(8100);
     expect(reply.reason.endsWith("[truncated]")).toBe(true);
     expect(cleanReason("short")).toBe("short");
+    expect(cleanReason("a\u{e0041}\u{e007f}b")).toBe("ab");
     const { deps: blank } = recorder(() => ({ decision: "block", reason: "\u202e\u200b" }));
     expect(await runAntigravityHook("Stop", payloads.Stop, blank)).toBe("{}");
   });
@@ -373,31 +374,49 @@ describe("antigravity event mapping through the runner", () => {
 describe("hook call plumbing", () => {
   const ok = { content: [{ type: "text", text: "{}" }] };
 
-  it("restores the selected organization once when a call fails on a fresh connection", async () => {
+  const orgClient = (current: { org: string }, calls: string[], failure: () => Error | undefined = () => (current.org !== "work" ? new Error("organization mismatch") : undefined)) => ({
+    callTool: async (tool: string) => { calls.push(tool); const failed = failure(); if (failed) throw failed; return ok; },
+    identity: async () => { calls.push("identity"); return { organization_id: current.org }; },
+    ensureSelectedOrg: async () => { calls.push("ensureSelectedOrg"); current.org = "work"; return {}; },
+  });
+
+  it("restores the selected organization once when the connection is in a different org", async () => {
     const calls: string[] = [];
-    let org = "home";
-    const client = {
-      callTool: async (tool: string) => { calls.push(tool); if (org !== "work") throw new Error("organization mismatch"); return ok; },
-      ensureSelectedOrg: async () => { calls.push("ensureSelectedOrg"); org = "work"; return {}; },
-    };
+    const client = orgClient({ org: "home" }, calls);
     expect(await orgAwareCall(client, "work")("session_heartbeat", {})).toBe(ok);
-    expect(calls).toEqual(["session_heartbeat", "ensureSelectedOrg", "session_heartbeat"]);
+    expect(calls).toEqual(["session_heartbeat", "identity", "ensureSelectedOrg", "session_heartbeat"]);
+  });
+
+  it("does not retry a failure that happened in the selected organization", async () => {
+    for (const message of ["Could not reach the control plane.", "Control-plane request failed (HTTP 503).", "Tool session_inbox failed."]) {
+      const calls: string[] = [];
+      const client = orgClient({ org: "work" }, calls, () => new Error(message));
+      await expect(orgAwareCall(client, "work")("session_inbox", { drain: true })).rejects.toThrow(message);
+      expect(calls).toEqual(["session_inbox", "identity"]);
+    }
+  });
+
+  it("rethrows the original failure when the organization check itself fails", async () => {
+    const calls: string[] = [];
+    const client = { ...orgClient({ org: "home" }, calls), identity: async () => { throw new Error("whoami down"); } };
+    await expect(orgAwareCall(client, "work")("session_inbox", {})).rejects.toThrow("organization mismatch");
+    expect(calls).toEqual(["session_inbox"]);
   });
 
   it("makes no extra request on success, without a selected org, or after one restore", async () => {
     const calls: string[] = [];
-    const good = { callTool: async () => { calls.push("call"); return ok; }, ensureSelectedOrg: async () => { calls.push("ensure"); } };
+    const good = orgClient({ org: "work" }, calls);
     await orgAwareCall(good, "work")("t", {});
-    expect(calls).toEqual(["call"]);
-    const bad = { callTool: async () => { calls.push("call"); throw new Error("down"); }, ensureSelectedOrg: async () => { calls.push("ensure"); } };
+    expect(calls).toEqual(["t"]);
     calls.length = 0;
-    await expect(orgAwareCall(bad, undefined)("t", {})).rejects.toThrow("down");
-    expect(calls).toEqual(["call"]);
+    const down = orgClient({ org: "work" }, calls, () => new Error("down"));
+    await expect(orgAwareCall(down, undefined)("t", {})).rejects.toThrow("down");
+    expect(calls).toEqual(["t"]);
     calls.length = 0;
-    const call = orgAwareCall(bad, "work");
+    const call = orgAwareCall(down, "work");
     await expect(call("t", {})).rejects.toThrow("down");
     await expect(call("t", {})).rejects.toThrow("down");
-    expect(calls).toEqual(["call", "ensure", "call", "call"]);
+    expect(calls).toEqual(["t", "identity", "t"]);
   });
 
   it("resolves once with the neutral reply when the work hangs, and never twice when it races the deadline", async () => {

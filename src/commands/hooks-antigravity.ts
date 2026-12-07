@@ -62,7 +62,7 @@ function isOurs(value: unknown): boolean {
 
 /** Text from an untrusted hook file, made safe to print: no control or bidi characters, bounded. */
 function safe(text: string, max = 120): string {
-  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "?");
+  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "?");
   return clean.length > max ? `${clean.slice(0, max)}...` : clean;
 }
 
@@ -256,7 +256,7 @@ function resultBody(result: McpResult): unknown {
 /** The reason handed to the agent as its next instruction: bounded, with control and bidi characters removed. */
 const MAX_REASON = 8000;
 export function cleanReason(text: string): string {
-  const clean = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "");
+  const clean = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "");
   return clean.length > MAX_REASON ? `${clean.slice(0, MAX_REASON)}\n[truncated]` : clean;
 }
 
@@ -310,8 +310,9 @@ export async function runAntigravityHook(event: string, payload: unknown, deps: 
         // The server answers {"decision":"block","reason":...} when it claimed messages; agy
         // continues only on "continue".
         const body = resultBody(drained);
-        const reason = object(body) && body.decision === "block" ? str(body.reason) : undefined;
-        if (reason && cleanReason(reason).trim()) return JSON.stringify({ decision: "continue", reason: cleanReason(reason) });
+        const raw = object(body) && body.decision === "block" ? str(body.reason) : undefined;
+        const reason = raw ? cleanReason(raw) : "";
+        if (reason.trim()) return JSON.stringify({ decision: "continue", reason });
         break;
       }
       default:
@@ -335,11 +336,17 @@ async function readStdin(limit = 1_048_576): Promise<string> {
 
 /**
  * Wraps a tool call so a multi-organization OAuth session works from a fresh connection: each hook
- * process starts in the home organization, so when a call fails the selected organization is
- * restored once and the call retried. The common path costs no extra request.
+ * process starts in the home organization. When a call fails, the connection's organization is
+ * checked; only if it differs from the selected one is the selection restored and the call retried.
+ * Any other failure is rethrown untouched, because retrying could claim a second inbox message.
+ * Pass no `activeOrgId` for API-key sessions, which cannot switch organizations.
  */
 export function orgAwareCall(
-  client: { callTool: (tool: string, args: JsonObject) => Promise<McpResult>; ensureSelectedOrg: () => Promise<unknown> },
+  client: {
+    callTool: (tool: string, args: JsonObject) => Promise<McpResult>;
+    identity: () => Promise<JsonObject>;
+    ensureSelectedOrg: () => Promise<unknown>;
+  },
   activeOrgId?: string,
 ): (tool: string, args: JsonObject) => Promise<McpResult> {
   let restored = false;
@@ -348,6 +355,9 @@ export function orgAwareCall(
     catch (error) {
       if (!activeOrgId || restored) throw error;
       restored = true;
+      let current: unknown;
+      try { current = (await client.identity()).organization_id; } catch { throw error; }
+      if (current === activeOrgId) throw error;
       await client.ensureSelectedOrg();
       return client.callTool(tool, args);
     }
@@ -382,7 +392,7 @@ export async function runAntigravityHookCli(event: string, name?: string): Promi
     const client = new ControlPlaneClient(session, deadlineFetch(deadline));
     let payload: unknown;
     try { payload = JSON.parse(await readStdin()); } catch { payload = undefined; }
-    return runAntigravityHook(event, payload, { call: orgAwareCall(client, session.active_org_id), name, orgId: session.active_org_id });
+    return runAntigravityHook(event, payload, { call: orgAwareCall(client, session.kind === "oauth" ? session.active_org_id : undefined), name, orgId: session.active_org_id });
   });
   process.stdout.write(output ? `${output}\n` : "", () => process.exit(0));
 }
