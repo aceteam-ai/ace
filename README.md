@@ -19,7 +19,8 @@ subject and an empty squash body.
 ## Harness presence hooks
 
 After configuring the `aceteam` MCP server, install liveness hooks with
-`ace hooks install --harness claude-code` or `ace hooks install --harness codex`.
+`ace hooks install --harness claude-code`, `--harness codex`, or
+`--harness antigravity` (see below).
 User scope is the default. Add `--scope project` for one repo, or `--name`
 for a dedicated launcher. Names otherwise derive from each session's cwd.
 `ace hooks status --harness claude-code` lists bindings and checks MCP setup.
@@ -95,6 +96,63 @@ the AceTeam MCP server for the lane's cwd and run `ace hooks status --harness
 codex` before using the hooks. Status checks configuration, not live MCP
 connectivity. If Claude Code reports that the server is disconnected, use
 `/mcp` to reconnect it; queued messages remain available afterward.
+
+### Antigravity CLI (`agy`)
+
+`ace hooks install --harness antigravity` installs presence hooks for the
+Antigravity CLI. It takes the same `--scope`, `--name`, `--dry-run`, `status`
+and `uninstall` options. The hooks need an `ace login` and `ace` on the
+`PATH` of the shell that runs agy.
+
+Verified against agy 1.5.25 (hook documentation embedded in the binary, its
+`/hooks` listing, and live `agy -p` runs with logging hooks):
+
+- agy does not read hooks from `settings.json` (`--settings` rejects a
+  `hooks` key). It reads `hooks.json`: `<workspace>/.agents/hooks.json` (live
+  verified) and the user file `~/.gemini/config/hooks.json` (from the agy
+  changelog; not live verified here). `--scope user` and `--scope project`
+  write those two files.
+- The file is an object of named hooks. This installer owns one entry named
+  `aceteam`. Other entries, and any handler you add inside `aceteam`, are
+  kept on install, upgrade and uninstall. Uninstall removes only handlers
+  whose command starts with `ace hooks run --harness antigravity`, in any
+  entry.
+- Events: `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`,
+  `PostInvocation`, `Stop`. A `UserPromptSubmit` entry is silently dropped
+  from `hooks.json`. There is no notification, permission or session-end
+  event.
+- Only `type: "command"` handlers run, with a payload on stdin and a JSON
+  reply on stdout. Keys are camelCase. Every payload carries
+  `conversationId`, `rootConversationId`, `cwd`, `workspacePaths`,
+  `modelName`, `lastUserInput`, `hookEventName`, `transcriptPath` and
+  `artifactDirectoryPath`. `PreInvocation` adds `invocationNum` (0 for the
+  first model call of a turn) and `initialNumSteps`. Tool events add
+  `stepIdx` and `toolCall` (`id`, `name`, `args`). `Stop` adds
+  `executionNum`, `terminationReason` (`NO_TOOL_CALL`, `USER_CANCELED`,
+  `ERROR` and others), `fullyIdle`, `continuationActive` and `error`.
+  Subagent payloads also carry `parentConversationId`.
+- Replies: `Stop` continues the agent only with
+  `{"decision":"continue","reason":"..."}`. A `PreToolUse` reply is read as a
+  permission decision, and `{}` denied the tool in a live run, so its handler
+  must print nothing. Other events accept `{}`. Failed or timed-out hooks
+  fail open. The default timeout is 30 seconds.
+
+What the hooks do, with each handler running `ace hooks run`, which calls
+the control plane with the stored login (the hook file holds no credentials):
+
+| Event | Heartbeat |
+| --- | --- |
+| `SessionStart` | registers the session (harness `antigravity`, machine, cwd, conversation id) |
+| `PreInvocation` | busy, on the first model call of a turn only |
+| `PreToolUse`, `PostToolUse` | busy; `PreToolUse` discards stdout |
+| `Stop` | drains the session inbox and returns the next queued item as `continue`; marks idle when the inbox is empty and no background task runs; on `USER_CANCELED`, `ERROR`, or while `continuationActive` it only marks idle, so a continuation is requested once per turn and a failed turn claims nothing |
+
+Subagent activity is reported on the root conversation, and subagent turn
+boundaries are ignored. Each hook call abandons its network request about
+1.5 seconds before agy's timeout and always exits 0. The `continue` reason is capped at 8000 characters with control and bidirectional characters removed. A multi-organization OAuth login restores its selected organization and retries once, but only when a failed call finds the connection in a different organization; other failures are never retried. The generated `PreToolUse` command uses `>/dev/null`, so the hooks target POSIX shells. Because agy has no
+permission or notification event, sessions are never reported as blocked on
+`human:permission`. Idle presence after a turn is the only wake signal: like
+Codex, agy receives queued messages at its next turn end.
 
 ## Install
 
