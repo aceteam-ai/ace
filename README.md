@@ -19,7 +19,8 @@ subject and an empty squash body.
 ## Harness presence hooks
 
 After configuring the `aceteam` MCP server, install liveness hooks with
-`ace hooks install --harness claude-code` or `ace hooks install --harness codex`.
+`ace hooks install --harness claude-code`, `--harness codex`, or
+`--harness antigravity` (see below).
 User scope is the default. Add `--scope project` for one repo, or `--name`
 for a dedicated launcher. Names otherwise derive from each session's cwd.
 `ace hooks status --harness claude-code` lists bindings and checks MCP setup.
@@ -28,14 +29,39 @@ changes and resulting hooks file without writing it. Run
 `ace hooks uninstall --harness codex` to remove only AceTeam MCP hooks;
 `--scope project` works for install, status, and uninstall.
 
+### Waking an idle Codex session
+
+`ace hooks wake --harness-session-id <uuid> --state idle --pending <n>` queues
+one constant wake message with `codex queue`, so an idle Codex session pulls its
+inbox on its own Stop hook. The thread must be given as a UUID; session names are
+rejected. `--state` and `--pending` come from the control plane's session
+listing, because `codex queue` itself does not report whether a thread is idle.
+Anything other than `idle` with pending messages is refused without calling
+Codex. Failures return one typed code (`invalid_session_id`, `not_idle`,
+`nothing_pending`, `codex_unavailable`, `session_not_found`, `unreachable`,
+`timeout`, `queue_failed`) and exit 1. With `--json`, success prints
+`{"status":"queued"}` on stdout and a refusal prints
+`{"error":{"code":"not_idle","message":"..."}}` on stderr, where `code` is one of
+the strings above. `--quiet` suppresses the success line. A usage error (missing
+option, a `--pending` that is not a decimal integer) exits 2 and, with `--json`,
+prints `{"error":{"code":2,"message":"..."}}` with a numeric code, like the rest
+of the CLI. Branch on the exit status first: 0 queued, 1 typed wake error, 2
+usage. The timeout kills the whole codex process group. There is no terminal,
+tmux, or keystroke fallback, and no retry; callers own scheduling.
+
 The installer preserves unrelated settings and hooks, prints changed
 bindings, and reports `no changes` on a repeat run. Hooks reuse the existing
 MCP connection and contain no credentials. User input records busy; Stop
 drains pending messages before declaring idle. Both harnesses refresh busy
 presence after supported tool completions, including local tools. MCP hooks
 reuse the connection without triggering other hooks. Claude Code additionally
-observes permission and input notifications.
-These notifications need the companion blocked-state backend slice.
+observes permission and input notifications. The permission notification
+covers ordinary and sandbox network prompts. It asks the server to keep an open
+`human:input` block (`preserve_blocked_on`), so a notification during a question
+cannot replace it. `PermissionRequest` is not hooked: it would replace an open
+question and also fires when a call is auto-denied with no dialog.
+These notifications need the companion blocked-state backend slice
+(aceteam-ai/aceteam#15597 for the preserve hint).
 
 Claude Code also declares `human:input` before `AskUserQuestion`. Its existing
 successful-tool completion heartbeat clears that declaration after an answer,
@@ -43,7 +69,10 @@ including successful MCP tools that requested elicitation. Stop's idle signal
 also clears it. These observers never supply an answer or change a permission
 decision. The blocked-state backend is aceteam-ai/aceteam#10479, part of
 aceteam-ai/aceteam#10470. Actual question and elicitation event sequences still
-require operator-driven live verification. Codex remains declaration-only.
+require operator-driven live verification. Esc cancellation, and a denial or
+Esc on a permission dialog, have no confirmed cleanup hook; the stale block remains
+until the next prompt. A failed approved tool also keeps it until the next
+successful tool or Stop. Codex remains declaration-only.
 
 Codex requires operator trust review before changed hooks can run. Its
 current MCP runtime does not support SessionEnd, so the installer omits
@@ -67,6 +96,63 @@ the AceTeam MCP server for the lane's cwd and run `ace hooks status --harness
 codex` before using the hooks. Status checks configuration, not live MCP
 connectivity. If Claude Code reports that the server is disconnected, use
 `/mcp` to reconnect it; queued messages remain available afterward.
+
+### Antigravity CLI (`agy`)
+
+`ace hooks install --harness antigravity` installs presence hooks for the
+Antigravity CLI. It takes the same `--scope`, `--name`, `--dry-run`, `status`
+and `uninstall` options. The hooks need an `ace login` and `ace` on the
+`PATH` of the shell that runs agy.
+
+Verified against agy 1.5.25 (hook documentation embedded in the binary, its
+`/hooks` listing, and live `agy -p` runs with logging hooks):
+
+- agy does not read hooks from `settings.json` (`--settings` rejects a
+  `hooks` key). It reads `hooks.json`: `<workspace>/.agents/hooks.json` (live
+  verified) and the user file `~/.gemini/config/hooks.json` (from the agy
+  changelog; not live verified here). `--scope user` and `--scope project`
+  write those two files.
+- The file is an object of named hooks. This installer owns one entry named
+  `aceteam`. Other entries, and any handler you add inside `aceteam`, are
+  kept on install, upgrade and uninstall. Uninstall removes only handlers
+  whose command starts with `ace hooks run --harness antigravity`, in any
+  entry.
+- Events: `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`,
+  `PostInvocation`, `Stop`. A `UserPromptSubmit` entry is silently dropped
+  from `hooks.json`. There is no notification, permission or session-end
+  event.
+- Only `type: "command"` handlers run, with a payload on stdin and a JSON
+  reply on stdout. Keys are camelCase. Every payload carries
+  `conversationId`, `rootConversationId`, `cwd`, `workspacePaths`,
+  `modelName`, `lastUserInput`, `hookEventName`, `transcriptPath` and
+  `artifactDirectoryPath`. `PreInvocation` adds `invocationNum` (0 for the
+  first model call of a turn) and `initialNumSteps`. Tool events add
+  `stepIdx` and `toolCall` (`id`, `name`, `args`). `Stop` adds
+  `executionNum`, `terminationReason` (`NO_TOOL_CALL`, `USER_CANCELED`,
+  `ERROR` and others), `fullyIdle`, `continuationActive` and `error`.
+  Subagent payloads also carry `parentConversationId`.
+- Replies: `Stop` continues the agent only with
+  `{"decision":"continue","reason":"..."}`. A `PreToolUse` reply is read as a
+  permission decision, and `{}` denied the tool in a live run, so its handler
+  must print nothing. Other events accept `{}`. Failed or timed-out hooks
+  fail open. The default timeout is 30 seconds.
+
+What the hooks do, with each handler running `ace hooks run`, which calls
+the control plane with the stored login (the hook file holds no credentials):
+
+| Event | Heartbeat |
+| --- | --- |
+| `SessionStart` | registers the session (harness `antigravity`, machine, cwd, conversation id) |
+| `PreInvocation` | busy, on the first model call of a turn only |
+| `PreToolUse`, `PostToolUse` | busy; `PreToolUse` discards stdout |
+| `Stop` | drains the session inbox and returns the next queued item as `continue`; marks idle when the inbox is empty and no background task runs; on `USER_CANCELED`, `ERROR`, or while `continuationActive` it only marks idle, so a continuation is requested once per turn and a failed turn claims nothing |
+
+Subagent activity is reported on the root conversation, and subagent turn
+boundaries are ignored. Each hook call abandons its network request about
+1.5 seconds before agy's timeout and always exits 0. The `continue` reason is capped at 8000 characters with control and bidirectional characters removed. A multi-organization OAuth login restores its selected organization and retries once, but only when a failed call finds the connection in a different organization; other failures are never retried. The generated `PreToolUse` command uses `>/dev/null`, so the hooks target POSIX shells. Because agy has no
+permission or notification event, sessions are never reported as blocked on
+`human:permission`. Idle presence after a turn is the only wake signal: like
+Codex, agy receives queued messages at its next turn end.
 
 ## Install
 
@@ -140,6 +226,9 @@ with an error so a script does not mistake the control-plane session for ready.
 Use an agent ID from `ace agent list` if names collide. The control plane
 returns the response or its approval status when the turn finishes; the current
 agent MCP tool does not stream tokens or keep a conversation history.
+A refused turn exits 4. With `--json` the error includes the server's stable
+`kind` (`forbidden`, `not_found`, `conflict`, `transient` or `internal`), for
+example `{"error":{"code":4,"kind":"forbidden","message":"..."}}`.
 
 `--json` emits machine-readable output on every command, and `--quiet`
 suppresses successful output. For `ace mcp`, `--json` alone selects JSON
@@ -351,6 +440,18 @@ when it starts a Docker proxy for this host. Use the same option in a manual
 export UPSTREAM_OPENAI_BASE_URL=http://node.internal:8000/v1
 ace init
 ```
+
+The same upstream can be given as a flag, which takes precedence over every
+upstream environment variable. Use `--proxy-upstream-provider anthropic` for an
+Anthropic-style endpoint (the default is `openai`):
+
+```bash
+ace init --proxy-upstream http://node.internal:8000/v1
+```
+
+The flag value is validated like the environment variable: HTTP or HTTPS only,
+no credentials, query or fragment, and no loopback address. An invalid value
+stops `ace init` with an error before any setup step runs.
 
 Then point the coding agent at the local proxy:
 

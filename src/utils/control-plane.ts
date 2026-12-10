@@ -22,9 +22,23 @@ export class CliError extends Error {
   constructor(
     public readonly exitCode: 2 | 3 | 4,
     message: string,
+    /** Stable server error kind (for example "forbidden"), when the server sent one. */
+    public readonly kind?: string,
   ) {
     super(message);
   }
+}
+
+const ERROR_KIND = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Reads `structuredContent.error.kind` from an MCP error result, if well formed. */
+export function toolErrorKind(result: McpResult): string | undefined {
+  const structured = result.structuredContent;
+  if (!structured || typeof structured !== "object" || Array.isArray(structured)) return undefined;
+  const error = (structured as { error?: unknown }).error;
+  if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
+  const kind = (error as { kind?: unknown }).kind;
+  return typeof kind === "string" && ERROR_KIND.test(kind) ? kind : undefined;
 }
 
 export interface McpTool {
@@ -331,7 +345,7 @@ export class ControlPlaneClient {
         .filter((block) => block.type === "text" && block.text)
         .map((block) => block.text)
         .join("\n");
-      throw new CliError(4, detail || "Tool " + name + " failed.");
+      throw new CliError(4, detail || "Tool " + name + " failed.", toolErrorKind(result));
     }
     return result;
   }

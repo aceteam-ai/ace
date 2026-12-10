@@ -23,8 +23,10 @@ import {
 import { confirm } from "@inquirer/prompts";
 import { detectProvider, providerLabel } from "../utils/provider-detect.js";
 import {
+  applyProxyUpstreamFlag,
   detectContainerRuntime,
   inspectProxyForInit,
+  resolveProxyUpstream,
   startProxy,
 } from "../utils/proxy.js";
 import { DEMOS } from "../demos/index.js";
@@ -107,7 +109,28 @@ export async function installDeps(venvPython: string): Promise<void> {
 
 export const initCommand = new Command("init")
   .description("Initialize AceTeam CLI configuration")
-  .action(async () => {
+  .option(
+    "--proxy-upstream <url>",
+    "Base URL of the model endpoint the AEP proxy forwards to (overrides UPSTREAM_*_BASE_URL)"
+  )
+  .option(
+    "--proxy-upstream-provider <provider>",
+    "API shape of --proxy-upstream: openai (default) or anthropic"
+  )
+  .action(async (opts: { proxyUpstream?: string; proxyUpstreamProvider?: string }) => {
+    let proxyEnv: NodeJS.ProcessEnv;
+    try {
+      proxyEnv = applyProxyUpstreamFlag(
+        process.env,
+        opts.proxyUpstream,
+        opts.proxyUpstreamProvider
+      );
+      // Reject a bad flag value now, before any setup step runs.
+      if (opts.proxyUpstream !== undefined) resolveProxyUpstream(proxyEnv);
+    } catch (err) {
+      output.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     const configPath = getConfigPath();
     const rl = createInterface({ input: stdin, output: stdout });
 
@@ -268,7 +291,7 @@ export const initCommand = new Command("init")
     console.log(chalk.bold("\n6. SafeClaw Proxy"));
 
     const containerRuntime = detectContainerRuntime();
-    const inspection = containerRuntime ? inspectProxyForInit() : null;
+    const inspection = containerRuntime ? inspectProxyForInit(proxyEnv) : null;
     const upstream = inspection?.upstream ?? null;
     if (inspection?.warning) output.warn(inspection.warning);
     if (upstream) {
@@ -280,7 +303,7 @@ export const initCommand = new Command("init")
     } else if (containerRuntime) {
       if (inspection?.alreadyRunning) {
         ora().succeed("SafeClaw proxy already running on port 8899");
-        if (process.env.UPSTREAM_OPENAI_BASE_URL?.trim() || process.env.UPSTREAM_ANTHROPIC_BASE_URL?.trim()) {
+        if (proxyEnv.UPSTREAM_OPENAI_BASE_URL?.trim() || proxyEnv.UPSTREAM_ANTHROPIC_BASE_URL?.trim()) {
           output.warn(
             "An existing proxy is running. Stop it and run ace init again to apply the upstream URL."
           );

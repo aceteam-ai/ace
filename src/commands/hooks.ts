@@ -5,8 +5,9 @@ import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { proofHeader, redeemHook, resumeCodex } from "./lease-custody.js";
+import { AntigravityHookError, antigravityHooksPath, antigravityStatus, installAntigravityHooks, runAntigravityHookCli, uninstallAntigravityHooks } from "./hooks-antigravity.js";
 
-type Harness = "claude-code" | "codex";
+type Harness = "claude-code" | "codex" | "antigravity";
 type Scope = "user" | "project";
 type JsonObject = Record<string, unknown>;
 type Handler = JsonObject & { type: string; server: string; tool: string; input: JsonObject; timeout: number };
@@ -17,6 +18,8 @@ type CommandHook = JsonObject & { type: "command"; command: string; timeout: num
 class HookConfigError extends Error {}
 
 const knownEvents = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd", "Notification"]);
+// Written by an earlier draft of this observer; removed on upgrade.
+const obsoletePermissionRequestMatcher = "^(?!AskUserQuestion$).*";
 const knownMatchers = new Set(["AskUserQuestion", "permission_prompt", "elicitation_dialog", "idle_prompt"]);
 const knownTools = new Set(["session_heartbeat", "session_inbox", "session_unregister", "session_register"]);
 
@@ -27,7 +30,7 @@ function bindingLabel(event: string, group: Group, hook: JsonObject): string {
   return `${eventLabel}${matcherLabel}: ${toolLabel}`;
 }
 
-export function livenessHooks(harness: Harness, machine = hostname(), name?: string, executable = executableCommand(), scope: Scope = "user"): HookConfig {
+export function livenessHooks(harness: Exclude<Harness, "antigravity">, machine = hostname(), name?: string, executable = executableCommand(), scope: Scope = "user"): HookConfig {
   const registration: JsonObject = {
     harness, machine, cwd: "${cwd}", permission_mode: "${permission_mode}", presence_interval_s: 300,
     ...(harness === "codex" ? { harness_session_id: "${session_id}" } : {}),
@@ -46,8 +49,14 @@ export function livenessHooks(harness: Harness, machine = hostname(), name?: str
     hooks.SessionStart = [commandGroup(command("resume", 5)), group(handler("session_heartbeat", registration, 3))];
   } else {
     hooks.PreToolUse = [group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:input", reason: "Waiting for an operator answer" }), "AskUserQuestion")];
+    // Only the permission_prompt notification labels permission waits. It fires
+    // for a real dialog, ordinary or sandbox network, and carries no tool identity,
+    // so it asks the server to keep an open human:input block
+    // (preserve_blocked_on) and declare human:permission otherwise.
+    // PermissionRequest is deliberately not hooked: it would replace an open
+    // question and also fires when a call is auto-denied with no dialog.
     hooks.Notification = [
-      group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission" }), "permission_prompt"),
+      group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:permission", preserve_blocked_on: ["human:input"], reason: "Waiting for operator permission" }), "permission_prompt"),
       group(handler("session_heartbeat", { state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input" }), "elicitation_dialog"),
       group(handler("session_heartbeat", { state: "idle" }), "idle_prompt"),
     ];
@@ -121,6 +130,20 @@ async function updateHeadersHelper(scope: Scope, home: string | undefined, cwd: 
 export function mergeHooks(existing: HookConfig, desired: HookConfig): { config: HookConfig; changes: string[] } {
   const config = structuredClone(existing);
   const changes: string[] = [];
+  // Remove only the PermissionRequest observer this installer once wrote. Other
+  // PermissionRequest hooks, including custom ones on the same matcher, stay.
+  if (config.hooks.PermissionRequest && !desired.hooks.PermissionRequest) {
+    config.hooks.PermissionRequest = config.hooks.PermissionRequest.flatMap(group => {
+      if (group.matcher !== obsoletePermissionRequestMatcher) return [group];
+      const hooks = group.hooks.filter(hook => {
+        const obsolete = hook.type === "mcp_tool" && hook.server === "aceteam" && hook.tool === "session_heartbeat" && isDeepStrictEqual(hook.input, { state: "blocked", blocked_on: "human:permission", reason: "Waiting for operator permission", format: "hook" });
+        if (obsolete) changes.push(`remove PermissionRequest (${obsoletePermissionRequestMatcher}) session_heartbeat`);
+        return !obsolete;
+      });
+      return hooks.length ? [{ ...group, hooks }] : [];
+    });
+    if (!config.hooks.PermissionRequest.length) delete config.hooks.PermissionRequest;
+  }
   if (!desired.hooks.SessionStart && config.hooks.SessionStart) {
     config.hooks.SessionStart = config.hooks.SessionStart.flatMap(group => {
       const hooks = group.hooks.filter(hook => {
@@ -190,6 +213,7 @@ export function mergeHooks(existing: HookConfig, desired: HookConfig): { config:
 }
 
 export function hooksPath(harness: Harness, scope: Scope, home = homedir(), cwd = process.cwd()): string {
+  if (harness === "antigravity") return antigravityHooksPath(scope, home, cwd);
   return join(scope === "user" ? home : cwd, harness === "claude-code" ? ".claude" : ".codex", harness === "claude-code" ? "settings.json" : "hooks.json");
 }
 
@@ -216,6 +240,7 @@ async function writeConfig(path: string, before: { text: string; mode: number },
 }
 
 export async function installHooks(harness: Harness, scope: Scope, name?: string, home?: string, cwd?: string, dryRun = false): Promise<string[]> {
+  if (harness === "antigravity") return installAntigravityHooks(scope, name, home, cwd, dryRun);
   if (name && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) throw new HookConfigError("Name must be lowercase, start with a letter or digit, and contain at most 64 letters, digits, periods, underscores, or hyphens.");
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
@@ -233,6 +258,7 @@ export async function installHooks(harness: Harness, scope: Scope, name?: string
 }
 
 export async function uninstallHooks(harness: Harness, scope: Scope, home?: string, cwd?: string): Promise<string[]> {
+  if (harness === "antigravity") return uninstallAntigravityHooks(scope, home, cwd);
   const path = hooksPath(harness, scope, home, cwd);
   const before = await readConfig(path);
   const config = structuredClone(before.config);
@@ -260,6 +286,7 @@ export async function uninstallHooks(harness: Harness, scope: Scope, home?: stri
 }
 
 export async function hooksStatus(harness: Harness, scope: Scope, home = homedir(), cwd = process.cwd()): Promise<string[]> {
+  if (harness === "antigravity") return antigravityStatus(scope, home, cwd);
   const path = hooksPath(harness, scope, home, cwd);
   const { config } = await readConfig(path);
   const events = Object.entries(config.hooks).flatMap(([event, groups]) => groups.flatMap(group => group.hooks.filter(hook => hook.type === "mcp_tool" && hook.server === "aceteam").map(hook => bindingLabel(event, group, hook))));
@@ -287,7 +314,11 @@ export async function hooksStatus(harness: Harness, scope: Scope, home = homedir
 }
 
 function harnessOption(value: string): Harness {
-  if (value !== "claude-code" && value !== "codex") throw new Error("Harness must be claude-code or codex.");
+  if (value !== "claude-code" && value !== "codex" && value !== "antigravity") throw new Error("Harness must be claude-code, codex, or antigravity.");
+  return value;
+}
+function leaseHarnessOption(value: string): Exclude<Harness, "antigravity"> {
+  if (value !== "claude-code" && value !== "codex") throw new Error("Lease harness must be claude-code or codex.");
   return value;
 }
 function scopeOption(value: string): Scope {
@@ -310,9 +341,9 @@ hooksCommand.command("proof-header").description("Emit the local lease proof hea
   process.stdout.write(`${JSON.stringify(header)}\n`);
 });
 hooksCommand.command("redeem-claim").description("Store a lease claim returned by session_register")
-  .option("--harness <harness>", "claude-code or codex", harnessOption, "claude-code")
+  .option("--harness <harness>", "claude-code or codex", leaseHarnessOption, "claude-code")
   .option("--scope <scope>", "user or project", scopeOption, "user")
-  .action(async (options: { harness: Harness; scope: Scope }) => {
+  .action(async (options: { harness: Exclude<Harness, "antigravity">; scope: Scope }) => {
     const output = await redeemHook(await hookInput(), { harness: options.harness, scope: options.scope }).catch(() => "");
     if (output) process.stdout.write(`${output}\n`);
   });
@@ -322,13 +353,20 @@ hooksCommand.command("resume").description("Recover a Codex lease from local cus
     await resumeCodex(await hookInput(), { scope: options.scope }).catch(() => {});
   });
 for (const operation of ["install", "status", "uninstall"]) {
-  const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code or codex", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
+  const command = hooksCommand.command(operation).requiredOption("--harness <harness>", "claude-code, codex, or antigravity", harnessOption).option("--scope <scope>", "user or project", scopeOption, "user");
   if (operation === "install") command.option("--name <name>", "Dedicated launcher name; default derives each session name from its cwd").option("--dry-run", "Print planned changes and resulting file without writing");
   command.action(async (options: { harness: Harness; scope: Scope; name?: string; dryRun?: boolean }) => {
     try {
       const lines = operation === "install" ? await installHooks(options.harness, options.scope, options.name, undefined, undefined, options.dryRun) : operation === "uninstall" ? await uninstallHooks(options.harness, options.scope) : await hooksStatus(options.harness, options.scope);
       process.stdout.write(`${lines.join("\n")}\n`);
       if (operation === "install" && options.harness === "codex" && !options.dryRun) process.stdout.write("Review and trust the installed hooks in Codex. SessionEnd MCP hooks are omitted.\n");
-    } catch (error) { command.error(error instanceof HookConfigError ? error.message : "Unable to read or update hook configuration.", { exitCode: 1, code: "ace.hooksConfigError" }); }
+    } catch (error) { command.error(error instanceof HookConfigError || error instanceof AntigravityHookError ? error.message : "Unable to read or update hook configuration.", { exitCode: 1, code: "ace.hooksConfigError" }); }
   });
 }
+
+hooksCommand.command("run", { hidden: true })
+  .description("Handle one Antigravity hook event; reads the hook payload on stdin")
+  .requiredOption("--harness <harness>", "antigravity", value => { if (value !== "antigravity") throw new Error("Only antigravity is supported."); return value; })
+  .requiredOption("--event <event>", "Antigravity hook event name")
+  .option("--name <name>", "Dedicated launcher name")
+  .action(async (options: { event: string; name?: string }) => { await runAntigravityHookCli(options.event, options.name); });

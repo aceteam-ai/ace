@@ -135,6 +135,26 @@ describe("control-plane MCP client", () => {
     expect(fakeFetch.mock.calls.every(([, init]) => init?.redirect === "error")).toBe(true);
   });
 
+  it("carries the server error kind from structuredContent on a failed tool call", async () => {
+    const responses = [
+      new Response(JSON.stringify({ result: { protocolVersion: "2025-06-18" } }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      new Response(null, { status: 202 }),
+      new Response(JSON.stringify({ result: {
+        isError: true,
+        content: [{ type: "text", text: "Insufficient ACET balance." }],
+        structuredContent: { error: { kind: "conflict" } },
+      } }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    ];
+    const fakeFetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => responses.shift()!);
+    const client = new ControlPlaneClient(
+      { kind: "api_key", mcp_url: "https://aceteam.ai/mcp", access_token: "test" },
+      fakeFetch as unknown as typeof fetch,
+    );
+    await expect(client.callTool("chat_with_agent")).rejects.toMatchObject({
+      exitCode: 4, kind: "conflict", message: "Insufficient ACET balance.",
+    });
+  });
+
   it("fails closed if a single-org API key acts in a different org than its saved context", async () => {
     const responses = [
       new Response(JSON.stringify({ result: { protocolVersion: "2025-06-18" } }), { status: 200, headers: { "Content-Type": "application/json" } }),

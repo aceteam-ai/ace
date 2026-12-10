@@ -4,6 +4,7 @@ import { Command, CommanderError } from "commander";
 import { beginLegacyOutput, finishLegacyOutput } from "./utils/legacy-output.js";
 import { CliError } from "./utils/control-plane.js";
 import { hooksCommand } from "./commands/hooks.js";
+import { wakeCommand } from "./commands/codex-wake.js";
 
 function addOutputOptions(command: Command): void {
   const options = command.options.map((option) => option.long);
@@ -61,6 +62,7 @@ export async function createProgram(argv = process.argv): Promise<Command> {
     program.addCommand(agent.agentCommand);
     completion.addCompletionCommands(program);
   }
+  if (!hooksCommand.commands.includes(wakeCommand)) hooksCommand.addCommand(wakeCommand);
   program.addCommand(hooksCommand);
 
   addOutputOptions(program);

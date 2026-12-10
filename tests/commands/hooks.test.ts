@@ -171,12 +171,13 @@ describe("liveness hook installation", () => {
     expect(output).not.toContain("PRIVATE_VALUE");
   });
 
-  it("never installs a permission decision hook and binds Claude session identity", () => {
+  it("installs a passive permission notification observer and binds Claude session identity", () => {
     const config = livenessHooks("claude-code");
     expect(config.hooks.PermissionRequest).toBeUndefined();
     expect(config.hooks.UserPromptSubmit[0].hooks[0].input.harness_session_id).toBeUndefined();
     expect(config.hooks.SessionEnd).toBeUndefined();
     expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
+    expect(JSON.stringify(config)).not.toMatch(/permissionDecision|updatedInput|hookSpecificOutput/);
   });
 });
 
@@ -265,11 +266,13 @@ describe("built CLI diagnostic boundary", () => {
       }]);
       expect(status.stdout).toContain("PreToolUse (AskUserQuestion): session_heartbeat");
       expect(config.hooks.Notification.map((group: { matcher: string }) => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
+      expect(config.hooks.PermissionRequest).toBeUndefined();
+      expect(status.stdout).toContain("Notification (permission_prompt): session_heartbeat");
     } else {
       expect(config.hooks.PreToolUse).toBeUndefined();
+      expect(config.hooks.PermissionRequest).toBeUndefined();
       expect(config.hooks.Notification).toBeUndefined();
     }
-    expect(config.hooks.PermissionRequest).toBeUndefined();
     expect(config.hooks.Elicitation).toBeUndefined();
     expect(config.hooks.ElicitationResult).toBeUndefined();
     expect(JSON.stringify(config)).not.toMatch(/permissionDecision|updatedInput|hookSpecificOutput|Authorization|Bearer/);

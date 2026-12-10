@@ -6,6 +6,7 @@ vi.mock("node:child_process", () => ({
 
 import { execFileSync } from "node:child_process";
 import {
+  applyProxyUpstreamFlag,
   isProxyRunning,
   resolveProxyUpstream,
   startProxy,
@@ -219,5 +220,106 @@ describe("proxy container startup", () => {
     process.env.UPSTREAM_OPENAI_BASE_URL = "http://localhost:8899/v1";
     expect(startProxy("docker")).toBe(false);
     expect(mockExecFileSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("applyProxyUpstreamFlag", () => {
+  it("returns the environment unchanged when no flag is given", () => {
+    const env = { OPENAI_BASE_URL: "https://node.internal/v1" };
+    expect(applyProxyUpstreamFlag(env, undefined, undefined)).toEqual(env);
+  });
+
+  it("makes the flag value the only upstream, overriding the environment", () => {
+    const env = applyProxyUpstreamFlag(
+      {
+        UPSTREAM_OPENAI_BASE_URL: "https://env.internal/v1",
+        UPSTREAM_ANTHROPIC_BASE_URL: "https://env-anthropic.internal",
+        OPENAI_BASE_URL: "http://localhost:8899/v1",
+      },
+      "https://flag.internal:8000/v1",
+      undefined
+    );
+    expect(resolveProxyUpstream(env)).toEqual({
+      target: "https://flag.internal:8000",
+      provider: "openai",
+      sourceEnv: "UPSTREAM_OPENAI_BASE_URL",
+    });
+  });
+
+  it("selects the Anthropic provider when asked", () => {
+    const env = applyProxyUpstreamFlag({}, "https://flag.internal", "anthropic");
+    expect(resolveProxyUpstream(env)?.provider).toBe("anthropic");
+  });
+
+  it("does not mutate the caller's environment", () => {
+    const original = { UPSTREAM_OPENAI_BASE_URL: "https://env.internal/v1" };
+    applyProxyUpstreamFlag(original, "https://flag.internal", "anthropic");
+    expect(original).toEqual({ UPSTREAM_OPENAI_BASE_URL: "https://env.internal/v1" });
+  });
+
+  it("rejects an unknown provider with a clear error", () => {
+    expect(() => applyProxyUpstreamFlag({}, "https://flag.internal", "gemini"))
+      .toThrow("--proxy-upstream-provider must be openai or anthropic");
+  });
+
+  it("rejects a provider flag without an upstream URL", () => {
+    expect(() => applyProxyUpstreamFlag({}, undefined, "anthropic"))
+      .toThrow("--proxy-upstream-provider requires --proxy-upstream");
+  });
+
+  it.each([
+    ["", "HTTP or HTTPS"],
+    ["node.internal:8000", "HTTP or HTTPS"],
+    ["ftp://node.internal/v1", "HTTP or HTTPS"],
+    ["https://user:pass@node.internal/v1", "without credentials"],
+    ["http://localhost:8899/v1", "loopback"],
+  ])("applies the same validation to the flag value %j", (value, message) => {
+    expect(() => resolveProxyUpstream(applyProxyUpstreamFlag({}, value, undefined)))
+      .toThrow(message);
+  });
+});
+
+describe("custom upstream coverage and credential scope", () => {
+  const runArgs = (runtime: "docker" | "podman") =>
+    mockExecFileSync.mock.calls.find(
+      ([command, args]) => command === runtime && args?.[0] === "run"
+    )?.[1] as string[];
+
+  it("starts the same image and command for a custom upstream, changing only the target", () => {
+    startProxy("docker", 8899, resolveProxyUpstream({
+      UPSTREAM_OPENAI_BASE_URL: "https://node.internal/v1",
+    }));
+    const custom = runArgs("docker");
+    mockExecFileSync.mockClear();
+    startProxy("docker", 8899, resolveProxyUpstream({
+      UPSTREAM_OPENAI_BASE_URL: "https://other.internal/v1",
+    }));
+    const other = runArgs("docker");
+    expect(custom).toContain("ghcr.io/aceteam-ai/aep-proxy:latest");
+    expect(custom.slice(0, -1)).toEqual(other.slice(0, -1));
+    expect(custom.at(-1)).toBe("https://node.internal");
+  });
+
+  it("does not pass a provider key to a custom upstream by default", () => {
+    process.env.OPENAI_API_KEY = "test-openai-secret";
+    startProxy("docker", 8899, resolveProxyUpstream(
+      applyProxyUpstreamFlag({}, "https://node.internal/v1", undefined)
+    ));
+    const args = runArgs("docker");
+    expect(args).not.toContain("OPENAI_API_KEY");
+    expect(args).not.toContain("AEP_TARGET_API_KEY");
+    expect(JSON.stringify(args)).not.toContain("test-openai-secret");
+  });
+
+  it("scopes an opted-in key to the single configured target", () => {
+    process.env.OPENAI_API_KEY = "test-openai-secret";
+    process.env.ACE_PROXY_FORWARD_PROVIDER_KEY = "1";
+    startProxy("docker", 8899, resolveProxyUpstream(
+      applyProxyUpstreamFlag({}, "https://node.internal/v1", undefined)
+    ));
+    const args = runArgs("docker");
+    expect(args.filter((a) => a === "--target")).toHaveLength(1);
+    expect(args.at(-1)).toBe("https://node.internal");
+    expect(JSON.stringify(args)).not.toContain("test-openai-secret");
   });
 });
