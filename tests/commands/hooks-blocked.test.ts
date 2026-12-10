@@ -99,9 +99,10 @@ describe("S2 blocked-state installer companion", () => {
     expect(config.hooks.PreToolUse).toEqual([{
       matcher: "AskUserQuestion", hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: questionInput, timeout: 1.5 }],
     }]);
-    expect(config.hooks.PostToolUse).toEqual([{
+    expect(config.hooks.PostToolUse[0]).toEqual({
       hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: 1.5 }],
-    }]);
+    });
+    expect(config.hooks.PostToolUse[1].hooks[0].command).toContain("hooks redeem-claim");
     expect(config.hooks.Notification.map(group => group.matcher)).toEqual(["permission_prompt", "elicitation_dialog", "idle_prompt"]);
     expect(config.hooks.Notification[0].hooks[0].input).toEqual(permissionNotificationInput);
     expect(config.hooks.Notification[1].hooks[0].input).toEqual({ state: "blocked", blocked_on: "human:input", reason: "Waiting for operator input", format: "hook" });
@@ -115,9 +116,10 @@ describe("S2 blocked-state installer companion", () => {
   it("keeps Codex declaration-only and its S1 integer timeouts unchanged", () => {
     const config = livenessHooks("codex", "fixture-machine");
     expect(Object.keys(config.hooks).sort()).toEqual(["PostToolUse", "SessionStart", "Stop", "UserPromptSubmit"]);
-    expect(config.hooks.PostToolUse).toEqual([{
+    expect(config.hooks.PostToolUse[0]).toEqual({
       hooks: [{ type: "mcp_tool", server: "aceteam", tool: "session_heartbeat", input: { state: "busy", format: "hook" }, timeout: 2 }],
-    }]);
+    });
+    expect(config.hooks.PostToolUse[1].hooks[0].command).toContain("hooks redeem-claim");
     expect(config.hooks.SessionEnd).toBeUndefined();
     expect(config.hooks.UserPromptSubmit[0].hooks[0].input).toMatchObject({ state: "busy", harness_session_id: "${session_id}" });
     expect(config.hooks.Stop[0].hooks[0].input).toMatchObject({ idle_on_empty: true, harness_session_id: "${session_id}" });
